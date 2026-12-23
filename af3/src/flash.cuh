@@ -223,6 +223,16 @@ __device__ __forceinline__ void ldsm4t(uint32_t* r, const void* p) {
 #endif
 }
 
+inline bool flashAda20() {
+  static LF_TLS const bool enabled = [] {
+    if (ccOf() != 89) return false;
+    int dev, sms; CK(cudaGetDevice(&dev));
+    CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    return sms == 20;
+  }();
+  return enabled;
+}
+
 constexpr int FA_BK = 64;
 template <int D> __host__ __device__ constexpr int fa2Ldk() { return D == 32 || D == 8 ? D : D + 8; }
 template <int D> __device__ __forceinline__ int fa2Kv(int r, int c) {
@@ -617,18 +627,22 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
 // streaming every KS-th key tile through its own double buffer, merged at the end
 // (flash-decoding's split over keys, inside a block).
 constexpr int FS_BK = 32;
-template <int D> __host__ __device__ constexpr size_t fsStage() {
-  return (size_t)2 * FS_BK * (D + 8) * 2 + (size_t)16 * (FS_BK + 8) * 2 + FS_BK * 4;
+// On the 20-SM Ada, four 48-wide warps with two stages occupy 68,608 bytes:
+// only one block fits on an SM. With one stage and unpadded K/V rows, three
+// fit in shared memory. Each warp reuses its own tile after the last V read.
+template <int D, bool ONE = false> __host__ __device__ constexpr size_t fsStage() {
+  return (size_t)2 * FS_BK * (ONE ? D : D + 8) * 2 + (size_t)16 * (FS_BK + 8) * 2 + FS_BK * 4;
 }
-template <int D, int KS, bool MASKED = true>
+template <int D, int KS, bool MASKED = true, bool ONE = false>
 __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSplitHalf(const half* __restrict__ qkvg, const half* __restrict__ bias,
     int biasStride, const float* __restrict__ mask, half* __restrict__ out, int n, int heads, size_t r0, bool tr, float scale,
     const float* qBias) {
-  constexpr int BK = FS_BK, LDK = D + 8, LDB = BK + 8, LDO = D + 4;
-  constexpr size_t STAGE = fsStage<D>();
+  static_assert(!ONE || (D == 48 && KS == 4));
+  constexpr int BK = FS_BK, LDK = ONE ? D : D + 8, LDB = BK + 8, LDO = D + 4;
+  constexpr size_t STAGE = fsStage<D, ONE>(), PER_WARP = (ONE ? 1 : 2) * STAGE;
   extern __shared__ __align__(16) unsigned char smem[];
   int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
-  unsigned char* mine = smem + (size_t)warp * 2 * STAGE;
+  unsigned char* mine = smem + (size_t)warp * PER_WARP;
   auto Kst = [&](int s) { return (half*)(mine + s * STAGE); };
   auto Vst = [&](int s) { return Kst(s) + BK * LDK; };
   auto Bst = [&](int s) { return Vst(s) + BK * LDK; };
@@ -718,10 +732,10 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
   float o[D / 8][4] = {};
   float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
   for (int tile = warp, it = 0; tile < tiles; tile += KS, ++it) {
-    int st = it & 1;
+    int st = ONE ? 0 : (it & 1);
     cpWait<0>();
     __syncwarp();
-    if (tile + KS < tiles) issue((tile + KS) * BK, st ^ 1);
+    if (!ONE && tile + KS < tiles) issue((tile + KS) * BK, st ^ 1);
     const half *K = Kst(st), *V = Vst(st), *B = Bst(st); const float* Ms = Mst(st);
     const half* rowp = B + ((lane & 7) + ((lane >> 3) & 1) * 8) * LDB + (lane >> 4) * 8;
     float sv[BK / 8][4];
@@ -821,6 +835,10 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
         mma16816(o[et + 1], pa, vb[cur][2], vb[cur][3]);
       }
     }
+    if (ONE && tile + KS < tiles) {
+      __syncwarp();
+      issue((tile + KS) * BK, 0);
+    }
   }
   __shared__ float Mx[KS * 16], Ls[KS * 16];
   if (tig == 0) { Mx[warp * 16 + g] = m0; Mx[warp * 16 + g + 8] = m1; Ls[warp * 16 + g] = l0; Ls[warp * 16 + g + 8] = l1; }
@@ -862,7 +880,7 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
       float O0 = 0.f, O1 = 0.f;
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) {
-        const float* ksOs = (const float*)(smem + (size_t)ks * 2 * STAGE);
+        const float* ksOs = (const float*)(smem + (size_t)ks * PER_WARP);
         float2 ov = *reinterpret_cast<const float2*>(ksOs + row * LDO + e);
         O0 += ov.x * c[ks]; O1 += ov.y * c[ks];
       }
@@ -920,19 +938,19 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
         __floats2half2_rn(O0 * invL * sigm(gv.x), O1 * invL * sigm(gv.y));
   }
 }
-template <int D, int KS>
+template <int D, int KS, bool ONE = false>
 void flashSplitHalfAt(const half* qkvg, const half* bias, int stride, const float* mask, half* out,
                       int n, int heads, size_t r0, size_t rows, bool tr, float scale, const float* qBias) {
-  size_t smem = std::max((size_t)KS * 2 * fsStage<D>(), (size_t)KS * 16 * (D + 6) * 4);
+  size_t smem = std::max((size_t)KS * (ONE ? 1 : 2) * fsStage<D, ONE>(), (size_t)KS * 16 * (D + 6) * 4);
   if (mask) {
     static LF_TLS bool done = false;
-    if (!done) { smemAttr((flashSplitHalf<D, KS, true>), (int)smem); done = true; }
-    flashSplitHalf<D, KS, true><<<dim3((n + 15) / 16, (unsigned)(rows * heads)), 32 * KS, smem, STREAM>>>(
+    if (!done) { smemAttr((flashSplitHalf<D, KS, true, ONE>), (int)smem); done = true; }
+    flashSplitHalf<D, KS, true, ONE><<<dim3((n + 15) / 16, (unsigned)(rows * heads)), 32 * KS, smem, STREAM>>>(
       qkvg, bias, stride, mask, out, n, heads, r0, tr, scale, qBias);
   } else {
     static LF_TLS bool done = false;
-    if (!done) { smemAttr((flashSplitHalf<D, KS, false>), (int)smem); done = true; }
-    flashSplitHalf<D, KS, false><<<dim3((n + 15) / 16, (unsigned)(rows * heads)), 32 * KS, smem, STREAM>>>(
+    if (!done) { smemAttr((flashSplitHalf<D, KS, false, ONE>), (int)smem); done = true; }
+    flashSplitHalf<D, KS, false, ONE><<<dim3((n + 15) / 16, (unsigned)(rows * heads)), 32 * KS, smem, STREAM>>>(
       qkvg, bias, stride, mask, out, n, heads, r0, tr, scale, qBias);
   }
 }
@@ -1969,6 +1987,9 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
   }
   if (!FLASH_QHI && rows == 1 && n <= 192 && heads * ((n + 63) / 64) < 4 * 108 &&
       fitsSmem(4 * 2 * fsStage<D>() + 4 * 16 * 8)) {        // (the split's four warps' own buffers: 67 KB at D 48, past a T4's 64)
+    if constexpr (D == 48) {
+      if (flashAda20()) return flashSplitHalfAt<D, 4, true>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
+    }
     flashSplitHalfAt<D, 4>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
     return;
   }
