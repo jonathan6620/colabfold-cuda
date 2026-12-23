@@ -7,6 +7,7 @@ is open - kept as measurement logs.
 | file | |
 |---|---|
 | [`af3.md`](af3.md) | AlphaFold 3 and the models built on it (`af3/`) |
+| [Nucleo handoff](nucleo-handoff.md) | Reproduce the FP32 run and track agreement with the CASP17 submissions |
 | [`af2.md`](af2.md) | AlphaFold 2, monomer and multimer (`af2/`) |
 | [`ef2.md`](ef2.md) | ESMFold2 (`ef2/`) |
 | [`rfd4p.md`](rfd4p.md) | RFD4-Proteina (`rfd4p/`): its references, speed rounds, traps and open items |

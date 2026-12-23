@@ -4,6 +4,8 @@ The native CUDA ports, split out of LocalFold (2026-11-10) with their history. E
 reference and `dev/<port>.md` its development notes (what was measured, tried and not taken); this file is how to
 work here and the traps that cost time more than once.
 
+For Nucleo changes, see the [shared evaluation and contributor handoff](dev/nucleo-handoff.md).
+
 ## The rules of this repository
 
 - **One binary a model, at the top:** `bash build.sh` writes `./cf-af3`, `./cf-af2`, `./cf-ef2`, `./cf-bioemu2`,
