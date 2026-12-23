@@ -1275,7 +1275,8 @@ inline void diffusionSharedBuffers(int n) {
   mg::shared("sh.dn.upd", (size_t)n * (int)M.meta("batch.dense") * 3 * 4);
 }
 template <class T>
-void diffusionTransformer(float* act, const float* cond, const float* mask, int n) {
+void diffusionTransformer(float* act, const float* cond, const float* mask, int n,
+                          T* normTile = nullptr, T* rawTile = nullptr) {
   const std::string Tn = "diffusion.transformer";
   TransformerCache& tc = TCACHE;
   int C = (int)M.meta(Tn + ".channels"), Cc = (int)M.meta(Tn + ".condChannels");
@@ -1295,9 +1296,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   int tlo = 0, thi = n; if (tok) sh::rowsOf(n, mg::RANK, tlo, thi);
   const int held = tok ? sh::DROWS : n;              // this rank's real rows
   auto at = [&](auto* p, size_t ld) { return tok ? p + (size_t)tlo * ld : p; };
-  T* gNorm = scratch<T>("dt.gNorm", (size_t)n * ldn);
-  T* gRaw = scratch<T>("dt.gRaw", (size_t)n * ldr);
-  if (held) {
+  T* gNorm = normTile ? normTile : scratch<T>("dt.gNorm", (size_t)n * ldn);
+  T* gRaw = rawTile ? rawTile : scratch<T>("dt.gRaw", (size_t)n * ldr);
+  if (!normTile && held) {
     T* cn = scratch<T>("dt.cn", (size_t)n * Ca);
     T* condT = scratch<T>("dt.condT", (size_t)n * Ca);
     layerNormPlainOnesK<T><<<(unsigned)((held + 7) / 8), 256, 0, STREAM>>>(at(cond, Cc), at(cn, Ca), at(condT, Ca), held, Cc, Ca);
@@ -1722,12 +1723,76 @@ __global__ void denoiseOutK(const float* __restrict__ x, const float* __restrict
   o[i + 2] = (skip * x[i + 2] + out * upd[i + 2]) * m;
 }
 
+// The time-dependent AdaLN projections read only the precomputed single conditioning.
+// Keep four steps at once and use a fixed pointer per graph. A whole schedule would
+// cost 2.6 GB even at 59 tokens. Discard the tile with this fold's pre.* scratch.
+struct CondTile {
+  static constexpr int steps = 4, C = 768, Cc = 384, blocks = 24, K = 392;
+  static constexpr int ln = blocks * 4 * C, lr = blocks * 2 * C;
+  bool enabled = false;
+  int start = -1, slot = 0;
+  half *norm = nullptr, *raw = nullptr;
+  const half *wn = nullptr, *wr = nullptr;
+
+  // Changing the GEMM row count can change the accumulation order. Only the
+  // screened shapes and library on this device take the grouped path.
+  static bool supported(int n) {
+    if (!DIFF_HALF || ADA_RAW || mg::WORLD != 1 || n < 32 || n > 160 || !flashAda20() ||
+        TCACHE.nblocks != blocks || M.meta("diffusion.transformer.channels") != C ||
+        M.meta("diffusion.transformer.condChannels") != Cc || M.meta("diffusion.seqChannels") != Cc) return false;
+    int version;
+    CB(cublasGetVersion(H, &version));
+    return version == 120902;
+  }
+
+  void select(const float* single, int n, int s) {
+    const int rows = steps * n, ca = n <= 64 ? 416 : K;
+    slot = s % steps;
+    if (start == s - slot) return;
+    if (start < 0) {
+      // Up to 64 tokens the next 32-channel boundary keeps the short
+      // projection's reduction order. Both extra tails contain only zeros.
+      size_t bytes = (size_t)(rows + (ca == K ? 0 : ca)) * (ln + lr) * 2 + (size_t)rows * ca * 4;
+      if (!lever("diff.condTile", bytes)) { enabled = false; slot = 0; return; }
+      auto weight = [&](const std::string& name, int cols) -> const half* {
+        if (ca == K) return Wh(name);
+        half* w = scratch<half>("pre." + name, (size_t)ca * cols);
+        CK(cudaMemcpyAsync(w, Wh(name), (size_t)K * cols * sizeof(half), cudaMemcpyDeviceToDevice, STREAM));
+        CK(cudaMemsetAsync(w + (size_t)K * cols, 0, (size_t)(ca - K) * cols * sizeof(half), STREAM));
+        return w;
+      };
+      wn = weight(TCACHE.wNorm, ln);
+      wr = weight(TCACHE.wRaw, lr);
+      norm = scratch<half>("dt.gNorm", (size_t)rows * ln);
+      raw = scratch<half>("dt.gRaw", (size_t)rows * lr);
+    }
+    start = s - slot;
+    half* cn = scratch<half>("dt.cn", (size_t)rows * ca);
+    half* cr = scratch<half>("dt.condT", (size_t)rows * ca);
+    layerNormPlainOnesK<half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(
+        single + (size_t)start * n * Cc, cn, cr, rows, Cc, ca);
+    auto project = [&](const half* w, const half* x, half* y, int cols) {
+      const float one = 1.f, zero = 0.f;
+      CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, cols, rows, ca, &one,
+                      w, CUDA_R_16F, cols, x, CUDA_R_16F, ca, &zero, y, CUDA_R_16F, cols,
+                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    };
+    project(wn, cn, norm, ln);
+    project(wr, cr, raw, lr);
+  }
+};
+
 // Everything the denoiser computes once per fold.
 struct DiffusionFold {
   const float *trunkSingle, *trunkPair, *targetFeat, *seqMask;
   int n;
   EncoderOut enc; DecoderCache dec;
-  cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0;
+  CondTile tile;
+  cudaGraphExec_t graphs[CondTile::steps] = {};
+  const float* graphInput = nullptr; int calls = 0, graphNs = 0;
+  void clearGraphs() {
+    for (auto& g : graphs) if (g) { CK(cudaGraphExecDestroy(g)); g = nullptr; }
+  }
   const float* eagerInput = nullptr; int eagerNs = 0;   // the shape the last eager (allocating) call ran at
   // every step's single conditioning and its embedding projection, computed in one batch before
   // sampling (precomputeConditioning) - a step only copies its slices in
@@ -1945,7 +2010,12 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
     copyAddBroadcastK<<<blocks((np & 3) == 0 ? (rp >> 2) : rp), 256, 0, STREAM>>>(f.enc.tokenAct, snProj, act, np, rp);
   }
   dtap("transformer.act", act, rp);
-  if (DIFF_HALF) diffusionTransformer<half>(act, cond.single, f.seqMask, n);
+  if (DIFF_HALF) {
+    size_t offset = (size_t)f.tile.slot * n;
+    diffusionTransformer<half>(act, cond.single, f.seqMask, n,
+        f.tile.norm ? f.tile.norm + offset * CondTile::ln : nullptr,
+        f.tile.raw ? f.tile.raw + offset * CondTile::lr : nullptr);
+  }
   else diffusionTransformer<float>(act, cond.single, f.seqMask, n);
   stage("d.transformer");
   dtap("transformer.out", act, rows * perToken);
@@ -1993,6 +2063,8 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
     auto at = std::find(f.preLevels.begin(), f.preLevels.end(), noiseLevel);
     if (at == f.preLevels.end()) { fprintf(stderr, "noise level %g was not precomputed\n", noiseLevel); lfExit(1); }
     size_t s = at - f.preLevels.begin(), n = f.n;
+    if (f.tile.enabled && f.preLevels.size() >= 2 * CondTile::steps && f.preLevels.size() % CondTile::steps == 0)
+      f.tile.select(f.preSingle, f.n, (int)s);
     int Cs = (int)M.meta("diffusion.conditioning.seqChannels"), perToken = (int)M.meta("diffusion.perTokenChannels");
     size_t nSingle = n * Cs, nSnProj = n * perToken;
     float* dcSingle = scratch<float>("dc.single", nSingle);
@@ -2022,21 +2094,22 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs;
   // --stages runs eagerly but still counts the first call. Otherwise preWanted never
   // runs and profiling changes the conditioning GEMMs (and the fold) after step one.
-  if (!GRAPHS || f.calls++ == 0 || STAGES || (newShape && (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs))) {
+  auto& graph = f.graphs[f.tile.slot];
+  if (!GRAPHS || f.calls++ == 0 || STAGES || (newShape && (!graph || positionsNoisy != f.graphInput || NS != f.graphNs))) {
     f.eagerInput = positionsNoisy; f.eagerNs = NS;
     return denoiseCore(f, positionsNoisy, noiseLevel);
   }
-  if (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs) {     // (a batch of another size: its own graph)
-    if (f.graph) CK(cudaGraphExecDestroy(f.graph));
+  if (!graph || positionsNoisy != f.graphInput || NS != f.graphNs) {
+    if (positionsNoisy != f.graphInput || NS != f.graphNs) f.clearGraphs();
     cudaGraph_t g;
     CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
     denoiseCore(f, positionsNoisy, noiseLevel);
     CK(cudaStreamEndCapture(STREAM, &g));
-    CK(cudaGraphInstantiate(&f.graph, g, 0));
+    CK(cudaGraphInstantiate(&graph, g, 0));
     CK(cudaGraphDestroy(g));
     f.graphInput = positionsNoisy; f.graphNs = NS;
   }
-  CK(cudaGraphLaunch(f.graph, STREAM));
+  CK(cudaGraphLaunch(graph, STREAM));
   return scratch<float>("dn.out", (size_t)f.n * (int)M.meta("batch.dense") * 3 * NS);
 }
 inline float* denoise(const float* trunkSingle, const float* trunkPair, const float* targetFeat,
