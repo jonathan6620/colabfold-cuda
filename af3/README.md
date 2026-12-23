@@ -45,6 +45,37 @@ search). See the [top README](../README.md#what-you-need).
 
 Every model other than Boltz-2 and Chai-1 refuses a job that carries pocket or contact constraints.
 
+### Nucleo post-CASP
+
+The released `nucleo_post_casp.pt` can be converted offline. Use Python 3.11 or
+newer with the standard library and the `zstd` executable. The converter accepts
+only the pinned checkpoint, reads the verified tensor bytes by offset, and checks
+the complete uncompressed model hash. Give it a new directory.
+
+```sh
+python3 -IS af3/prepare_nucleo.py nucleo_post_casp.pt nucleo-weights
+./cf-af3 --model=nucleo1 --weights="$PWD/nucleo-weights" --job=rna.json \
+  --defaults --f32 --seed=101 --out=rna.cif
+```
+
+Inference, including featurisation and sampling, runs in the native executable.
+For a reproducible comparison, use the same RNA, one GPU, the same sample count,
+and the same 32-bit seed. On canonical RNA the release's reference conformers,
+row selection, rotations and compact, unpadded noise stream are used. Each seed
+gets a new trunk. Diffusion consumes samples together in chunks of five, or one
+for inputs above 2,560 tokens or 20,000 atoms. Changing the sample count can
+change the first draw. Nucleo defaults to Karras levels and Euler updates.
+The log reports the first seed or that the standard streams were used.
+In a batch an explicit line seed takes precedence over a process seed, which
+in turn takes precedence over `modelSeeds`.
+
+Validation covers unconditioned canonical RNA monomers and two-chain
+homodimers with empty `unpairedMsa` fields. The matching original settings are FP32, TF32 disabled in
+matmul and cuDNN, and the torch triangle implementations. The fast native
+profile and the release's BF16 defaults have different rounding. The
+`_sampleN` suffix is the draw index. Use `_ranking_scores.csv` for confidence
+order. A Nucleo summary preserves the precision of that score.
+
 ## Input
 
 ### A job file
@@ -160,7 +191,7 @@ than fetched. Folds are byte-identical either way.
 | `--recycles=N` | 3 | trunk recycles (N+1 passes; N for Chai-1) |
 | `--recycle-tolerance=<A>` | off | stop recycling once two consecutive passes move the predicted distances by less than this RMS |
 | `--steps=N` | 200 | diffusion steps |
-| `--update=`, `--schedule=`, `--no-churn` | `exponential`, `geometric` | the diffusion step and noise schedule. `--update=euler --schedule=karras` is AlphaFold 3's own sampler; `--no-churn` drops the noise injection. Chai-1's default is the exponential step on its own schedule |
+| `--update=`, `--schedule=`, `--no-churn` | `exponential`, `geometric` | the diffusion step and noise schedule. Nucleo defaults to `euler` and `karras`. `--update=euler --schedule=karras` is AlphaFold 3's own sampler; `--no-churn` drops the noise injection. Chai-1's default is the exponential step on its own schedule |
 | `--af3-defaults` | | AlphaFold 3's own run settings where the command sets neither: 10 recycles, 5 samples |
 | `--msa-draw=slot\|pass` | `slot` | the alignment rows a trunk pass reads. `slot`: AlphaFold 3's fresh draw of 1,024 rows each pass (Chai-1: its first rows), then every chain whose part of a drawn row is all gaps takes that part from one of its own unused rows that has residues - paired rows stay whole. `pass`: AlphaFold 3's own draw, which leaves a chain with few homologs beside deep ones out of most passes (CASP17's 9oef/9oeg antigen: 13 rows beside 10-14k, antigen DockQ ~0.03 under every model's own draw, 0.5-0.7 slot-drawn). Protenix keeps its own draw either way |
 | `--defaults` | | the model's own package's run settings where the command sets none (`cpp/featurise/run_defaults.h`, each read from its source): AlphaFold 3 10 recycles (11 passes) / 5 samples, Boltz-2 3 (4 passes) / 1, Chai-1 3 passes / 5 with its second-order sampler (`--chai-second-order`, chai-lab's `DiffusionConfig.second_order`), Protenix-2, OpenDDE, OpenDDE-v2, Helico and Nucleo 10 passes (`--recycles=9`) / 5, Mol-1 20 passes (`--recycles=19`) / 5, IntelliFold-2 10 recycles (11 passes) / 5, OpenBind-0 3 recycles (4 passes) / 5, all 200 steps, and RoseTTAFold3 10 passes / 5 at 50 steps. Every model has a row |

@@ -476,6 +476,14 @@ static int foldMain(int argc, char** argv) {
     fprintf(stderr, "--save-plm-embeddings requires one local Chai-1 protein job with its ESM2 tower\n");
     return 1;
   }
+  nucleo::Inputs rna;
+  if (family == "nucleo1") {
+    bool validSeeds = std::all_of(seedList.begin(), seedList.end(), [](uint64_t s){ return s <= UINT32_MAX; });
+    if (mg::WORLD == 1 && validSeeds && rna.start(seedList.front()))
+      printf("nucleo1: release RNA conformers, first seed %llu\n", (unsigned long long)seedList.front());
+    else
+      printf("nucleo1: standard native streams (release streams need canonical RNA, one GPU and 32-bit seeds)\n");
+  }
   float* tfDev = buildTargetFeat(savePlm ? out : "");
   int tfWidth = (int)M.meta("trunk.embedder.targetFeatWidth");
   F32_TF32 = tf32;
@@ -581,7 +589,7 @@ static int foldMain(int argc, char** argv) {
   // an AF3 dump - every seed's trunk is the same trunk, and it is run once for all of them as before.
   std::vector<std::vector<uint64_t>> seedGroups;
   // (several GPUs keep one trunk: their ranks are dealt out of the trunk's pair once it is done - not yet a trunk a seed)
-  if ((t.drawn || mcPossible) && mg::WORLD == 1) for (uint64_t s : seedList) seedGroups.push_back({ s });
+  if ((t.drawn || mcPossible || rna.active) && mg::WORLD == 1) for (uint64_t s : seedList) seedGroups.push_back({ s });
   else seedGroups.push_back(seedList);
   const int G = (int)seedGroups.size();
   if (G > 1) printf("trunk: one a seed (%d seeds), each drawing its own MSA rows\n", G);
@@ -604,6 +612,14 @@ static int foldMain(int argc, char** argv) {
       foldStart = std::chrono::steady_clock::now();
       diffMs = confMs = trunkMs = 0; bestScore = -1e30; best = 0; bestSeed = seedList[0]; bestSS = StructureScores{ false, 0.0 };
       conf = ConfidenceOut{}; x.clear(); bestContact.clear(); ranking.clear();
+    }
+    if (gi > 0 && rna.active) {
+      if (!rna.start(seedGroups[gi][0])) { fprintf(stderr, "nucleo1: expected a 32-bit seed\n"); return 1; }
+      F32_TF32 = false;
+      float* fresh = buildTargetFeat();
+      F32_TF32 = tf32;
+      CK(cudaMemcpyAsync(t.targetFeat, fresh, (size_t)t.n * t.F * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+      releaseScratch({ "targetFeat.encoder.", "enc.", "apl." });
     }
     if (gi > 0 || t.p16 != want16) {   // a fresh fold (or seed): the trunk restarts from zero recycled state
       size_t pp = (size_t)t.n * t.n * t.C;
@@ -687,7 +703,11 @@ static int foldMain(int argc, char** argv) {
       // tokens) lost its later passes' fresh MSA draws; against genuine OpenDDE on CASP17 30zr seed 106 (same draws,
       // fp32) the trunk was 1e-6 through pass 4 and 7.5e-2 at pass 5 (2026-12-05)
       t.pass = pass;
-      drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
+      // The row count and permutation precede diffusion on the release's streams.
+      if (rna.active && t.native && t.P > 0) {
+        auto rows = rna.rows.select(rna.gpu, t.P, t.Smax);
+        if (t.drawn) fillMsaRows(t, rows);
+      } else drawMsa(t);
       if (pass == 0) {
         if (fast) runTrunk<half>(t, trunkOracle ? seam : none); else runTrunk<float>(t, trunkOracle ? seam : none);
         afterPass(pass); if (converged(pass)) break; continue;
@@ -924,6 +944,8 @@ static int foldMain(int argc, char** argv) {
     if (runs.size() > perBatch && !sharded(t) && mg::WORLD == 1 &&
         lever("diff.batchAll", (runs.size() - perBatch) * (size_t)8192 * nD * dense))
       perBatch = runs.size();
+    // The release consumes the RNG streams one diffusion chunk at a time.
+    if (rna.active && !diffusion.multistep) perBatch = rna.chunk;
     if (sharded(t) && runs.size() > 10) { fprintf(stderr, "a sharded pair: ten seed x sample runs at most yet\n"); return 1; }
     for (size_t c0 = 0; c0 < runs.size(); c0 += perBatch) {
     const size_t cn = std::min(perBatch, runs.size() - c0);
@@ -955,6 +977,11 @@ static int foldMain(int argc, char** argv) {
     NS = (int)mySeeds.size();
     // --motif=<file>: "<token> <atom> <x> <y> <z>" lines, each named atom of that token found among its dense slots
     DiffusionOptions dopt = diffusion;
+    if (family == "nucleo1") {
+      if (!dopt.scheduleGiven && dopt.splitAt == 0) dopt.geometric = false;
+      if (!dopt.updateGiven) dopt.exponential = false;
+      if (rna.active) dopt.rna = &rna;
+    }
     if (!dopt.motifFile.empty()) {
       if (structural) { fprintf(stderr, "--motif: not on a model with structural tokens\n"); return 1; }
       std::ifstream mf(dopt.motifFile);
@@ -1446,13 +1473,16 @@ static int foldMain(int argc, char** argv) {
     const double sigmaMax0 = SAMPLER_SIGMA_MAX, tolerance0 = recycleTolerance; const DiffusionOptions diffusion0 = diffusion;
     const bool embeddings0 = saveEmbeddings, distogram0 = saveDistogram, secondOrder0 = CHAI_SECOND_ORDER;
     const std::string msaDraw0 = MSA_DRAW;
+    // --batch also uses the server loop. Preserve an explicit process seed
+    // across jobs even when the input JSON contains its own modelSeeds.
+    const bool processSeed = seedGiven;
     serveJobs(serveDir, "af3", [&](const std::string& input, const std::vector<std::string>& flags) {
       steps = steps0; recycles = recycles0; samples = samples0; out = "fold.pdb"; SAMPLER_SIGMA_MAX = sigmaMax0;
       MSA_DRAW = msaDraw0;
       diffusion = diffusion0; recycleTolerance = tolerance0;
       saveEmbeddings = embeddings0; saveDistogram = distogram0; CHAI_SECOND_ORDER = secondOrder0;
       framesDir.clear(); affinityChain.clear();
-      bool jobSeed = false, jobDefaults = false, jobModelDefaults = false, setR = false, setS = false, setSteps = false; seed = seedArg; seedsArg = seedsArg0;
+      bool jobSeed = false, jobSeeds = false, jobDefaults = false, jobModelDefaults = false, setR = false, setS = false, setSteps = false; seed = seedArg; seedsArg = seedsArg0;
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) out = f.substr(6);
         else if (!f.compare(0, 10, "--samples=")) { if (!samplesFlag(f.c_str() + 10, samples)) return 1; setS = true; }
@@ -1462,7 +1492,7 @@ static int foldMain(int argc, char** argv) {
         else if (!f.compare(0, 9, "--frames=")) framesDir = f.substr(9);
         else if (!f.compare(0, 11, "--recycles=")) { recycles = atoi(f.c_str() + 11); setR = true; }
         else if (!f.compare(0, 7, "--seed=")) { if (!seedFlag(f.c_str() + 7, seed)) return 1; jobSeed = true; }
-        else if (!f.compare(0, 8, "--seeds=")) { if (!seedsFlag(f.c_str() + 8, seedsArg)) return 1; }
+        else if (!f.compare(0, 8, "--seeds=")) { if (!seedsFlag(f.c_str() + 8, seedsArg)) return 1; jobSeeds = true; }
         else if (f == "--af3-defaults") jobDefaults = true;
         else if (f == "--defaults") jobModelDefaults = true;
         else if (!f.compare(0, 11, "--msa-draw=")) { if (!msaDrawFlag(f.substr(11))) return 1; }
@@ -1484,7 +1514,9 @@ static int foldMain(int argc, char** argv) {
       if (jobDefaults) { if (!setR) recycles = 10; if (!setS) samples = 5; }     // (as --af3-defaults does a cold fold)
       if (jobModelDefaults && !applyRunDefaults(family, setR, setS, setSteps, recycles, samples, steps)) return 1;
       if (!framesDir.empty() && !framesDirReady(framesDir)) return 1;
-      seedGiven = jobSeed; seedNow = jobSeed ? seed : seedArg;
+      if (jobSeed && !jobSeeds) seedsArg.clear();    // a line's --seed overrides a server --seeds
+      seedGiven = processSeed || jobSeed;
+      seedNow = jobSeed ? seed : seedArg;
       if (!affinityChain.empty() && family != "boltz2") { fprintf(stderr, "--affinity: only boltz2 predicts affinity\n"); return 1; }
       inputs = {input}; outs = {out};
       int seg = (int)M.segs.size();

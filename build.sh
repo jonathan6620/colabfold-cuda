@@ -144,6 +144,7 @@ for port in "${ports[@]}"; do
   # (the object a port links, and the stamp file that says it is the current one: the link waits
   # for that stamp, so a featuriser compiling beside it is never linked half-built or stale)
   extra=(); link=("$sobj"); linkstamp="$sobj.stamp"; linkwant="$fstamp"
+  [ "$port" != af3 ] || extra=("$here/af3/src/nucleo_rng.h" "$here/af3/src/nucleo_rna.inc")
   [ "$port" != plm ] || { extra=("$here"/ef2/src/*.cuh); link=(); }
   [ "$port" != msap ] || { extra=("$here"/ef2/src/*.cuh "$here"/ef2/src/fp8tri.cu); link=(); }
   # (mfold is Qwen3 on ef2's gemm and swiglu, so their headers are its sources too; it links no featuriser)
@@ -177,7 +178,9 @@ for port in "${ports[@]}"; do
   ( cd "$here/$port" && $prio nvcc -O1 -std=c++17 $archflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" ${defines[@]+"${defines[@]}"} -c src/$port.cu \
       -o "$out.o" >> "$log" 2>&1 \
     && for x in ${others[@]+"${others[@]}"}; do inc=(); [ "$(basename "$x")" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax"); \
-         $prio nvcc -O1 -std=c++17 $archflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" \
+         # Nucleo's Gaussian draws and noise levels require the ordinary CUDA math functions.
+         math="$fast"; [ "$(basename "$x")" != nucleo_draw.cu ] || math=""; \
+         $prio nvcc -O1 -std=c++17 $archflags --split-compile 0 --default-stream per-thread $math "${cupti[@]}" \
          ${defines[@]+"${defines[@]}"} ${inc[@]+"${inc[@]}"} -c "$x" -o "$out.$(basename "$x" .cu).o" >> "$log" 2>&1 || exit 1; done \
     && until [ ${#link[@]} = 0 ] || [ "$(cat "$linkstamp" 2>/dev/null)" = "$linkwant" ]; do
          [ "$(cat "$linkstamp" 2>/dev/null)" != failed ] || { echo "FAILED $port: no featuriser object" >> "$log"; exit 1; }

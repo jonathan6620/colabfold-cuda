@@ -6,6 +6,7 @@
 #include "../../cpp/af3/src/rigid.cuh"
 #include "../../cpp/structure.h"   // (chainLabel: the job's chain ids)
 #include "frames.cuh"
+#include "nucleo_sampler.cuh"
 #include <random>
 #include <condition_variable>
 #include <deque>
@@ -315,7 +316,7 @@ inline std::vector<float> sampleChai(int steps, const std::vector<uint64_t>& see
 //   --schedule-split=<A>:<K>: the geometric schedule in two segments, K steps down to that level and the rest
 //                below - measured, NOT a default: steps above ~4 A place assemblies and steps below settle ligands,
 //                and every reallocation of the default's 25 cost one or the other (docs/AF3.md)
-// The defaults are the exponential update on the geometric schedule with churn - every fold's, the page's too
+// The generic defaults are the exponential update on the geometric schedule with churn
 // (webgpu/af3/fold.js DIFFUSION_DEFAULTS): 200 Euler steps' ligand geometry at 25, level elsewhere (docs/AF3.md).
 // --update=euler --schedule=karras is AlphaFold 3's own sampler, for an oracle comparison.
 struct DiffusionOptions {
@@ -325,7 +326,9 @@ struct DiffusionOptions {
   double splitAt = 0; int splitAbove = 0;  // geometric in two segments: splitAbove steps down to splitAt (A), the rest below
   double stepScale = 0;        // --step-scale=S: the step's scale (0: the model's own - AF3's 1.5, chai-1's 2)
   bool scheduleGiven = false;  // --schedule= said (chai-1's default schedule is its own, not the geometric one)
+  bool updateGiven = false;
   bool given = false;          // a flag set one
+  nucleo::Inputs* rna = nullptr;  // a single Nucleo seed, all samples together
   // 🔴 MOTIF INPAINTING ON THE ANSWER (--motif=<file>, 2026-10-30): each step's denoised estimate has the listed atoms
   // replaced by their target coordinates, the target rigidly fitted onto the estimate's own atoms first (so the motif
   // keeps its internal geometry and the fold chooses where it sits); the noisy walk then steps toward that. Lines of
@@ -345,9 +348,9 @@ inline int diffusionFlag(const char* f, DiffusionOptions& o) {
     else { fprintf(stderr, "%s takes %s or %s, not %s\n", name, a, b, f + n); bad = true; }
     return true;
   };
-  if (!strcmp(f, "--update=multistep")) { o.exponential = o.multistep = true; o.given = true; return 1; }
+  if (!strcmp(f, "--update=multistep")) { o.exponential = o.multistep = true; o.updateGiven = o.given = true; return 1; }
   if (value("--schedule=", "karras", "geometric", o.geometric)) { o.scheduleGiven = o.given = true; return bad ? -1 : 1; }
-  if (value("--update=", "euler", "exponential", o.exponential)) { o.multistep = false; o.given = true; return bad ? -1 : 1; }
+  if (value("--update=", "euler", "exponential", o.exponential)) { o.multistep = false; o.updateGiven = o.given = true; return bad ? -1 : 1; }
   if (!strcmp(f, "--no-churn")) { o.churn = false; o.given = true; return 1; }
   if (!strncmp(f, "--step-scale=", 13)) {
     o.stepScale = atof(f + 13);
@@ -448,8 +451,10 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     steps = (int)levels.size() - 1;
   }
   if (!opt.churn) gamma0 = 0;
-  std::vector<float> rot((size_t)steps * ns * 12), tHats(steps);
-  for (int k = 0; k < ns; ++k) {
+  const bool rna = opt.rna && !opt.multistep;
+  if (rna && !opt.geometric && tail == 2) nucleo::schedule(levels, sigmaMin, sigmaMax, rho);
+  std::vector<float> rot(rna ? 0 : (size_t)steps * ns * 12), tHats(steps);
+  if (!rna) for (int k = 0; k < ns; ++k) {
     Normal normal(seeds[k]);
     for (int s = 0; s < steps; ++s) {
       double v0[3] = {normal(), normal(), normal()}, v1[3] = {normal(), normal(), normal()};
@@ -467,19 +472,27 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     }
   }
   float* dX = scratch<float>("sample.x", all3);
-  uint64_t* dSeeds = scratch<uint64_t>("sample.seeds", ns);
-  CK(cudaMemcpyAsync(dSeeds, seeds.data(), ns * 8, cudaMemcpyHostToDevice, STREAM));
-  initialNoiseK<<<blocks(all3), 256, 0, STREAM>>>(dX, n3, dSeeds, (float)levels[0], all3);
-  float* dRot = scratch<float>("sample.rot", rot.size());
-  CK(cudaMemcpyAsync(dRot, rot.data(), rot.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+  nucleo::Sampler sampler;
+  uint64_t* dSeeds = nullptr;
+  float* dRot = nullptr;
+  if (rna) sampler.begin(*opt.rna, mask, ns, steps, (float)levels[0], dX);
+  else {
+    dSeeds = scratch<uint64_t>("sample.seeds", ns);
+    CK(cudaMemcpyAsync(dSeeds, seeds.data(), ns * 8, cudaMemcpyHostToDevice, STREAM));
+    initialNoiseK<<<blocks(all3), 256, 0, STREAM>>>(dX, n3, dSeeds, (float)levels[0], all3);
+    dRot = scratch<float>("sample.rot", rot.size());
+    CK(cudaMemcpyAsync(dRot, rot.data(), rot.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+  }
   float* dMask = scratch<float>("sample.mask", atoms);
   CK(cudaMemcpyAsync(dMask, mask.data(), atoms * sizeof(float), cudaMemcpyHostToDevice, STREAM));
   float* dNoisy = scratch<float>("sample.noisy", all3); float* dC = scratch<float>("sample.centroid", 3 * ns);
+  if (rna) CK(cudaMemsetAsync(dNoisy, 0, all3 * sizeof(float), STREAM));
   float* dPrev = opt.multistep ? scratch<float>("sample.prev", all3) : nullptr;
   if (dPrev) CK(cudaMemsetAsync(dPrev, 0, all3 * 4, STREAM));
   for (int s = 0; s < steps; ++s) {
     double previous = levels[s], level = levels[s + 1];
-    tHats[s] = (float)(previous * (1 + (level > gammaMin ? gamma0 : 0)));
+    double factor = 1 + (level > gammaMin ? gamma0 : 0);
+    tHats[s] = rna ? (float)previous * (float)factor : (float)(previous * factor);
   }
   if (onLevels) onLevels(tHats);       // every step's noise level, before the first step
   float* dLevels = scratch<float>("sample.levels", steps);
@@ -489,7 +502,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     // Zero nominal churn stays zero after tHat is rounded to float32.
     double injected = (level > gammaMin && gamma0 != 0)
         ? noiseScale * std::sqrt(std::max(0.0, tHat * tHat - previous * previous)) : 0.0;
-    centroidAugmentNoiseK<<<ns, 1024, 0, STREAM>>>(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12,
+    if (rna) sampler.augment(step - 1, (float)previous, (float)tHat, (float)noiseScale, dX, dNoisy, dC);
+    else centroidAugmentNoiseK<<<ns, 1024, 0, STREAM>>>(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12,
                                                    dSeeds, (uint32_t)step, (float)injected, atoms);
     const float* d = denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);
     if (step == 1 && STAGES) { CK(cudaStreamSynchronize(STREAM)); STAGE_MS.clear(); }
@@ -510,9 +524,13 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       multistepK<<<blocks(atoms * ns), 256, 0, STREAM>>>(dX, dNoisy, d, dPrev, dMask, dC,
                                                           dRot + (size_t)(step - 1) * ns * 12, (float)coef, (float)w,
                                                           atoms, atoms * ns);
+    else if (rna && !opt.exponential)
+      nucleo::updateK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, (float)tHat,
+                                                       (float)stepScale * ((float)level - (float)tHat), all3);
     else
       eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, (float)coef, all3);
   }
+  if (rna) opt.rna->gpu = sampler.gpu;
   return download(dX, all3);
 }
 
@@ -794,11 +812,14 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
       fprintf(f, "]");
     }
     fprintf(f, "],\n");
-    if (std::isfinite(iptm)) fprintf(f, "  \"iptm\": %.2f,\n", iptm);
-    fprintf(f, "  \"ptm\": %.2f,\n  \"ranking_score\": %.2f,\n", ptm, ranking);
-    if (std::isfinite(ptmRna)) fprintf(f, "  \"ptm_rna\": %.2f,\n", ptmRna);   // (Nucleo's: pTM over the RNA tokens)
-    fprintf(f, "  \"fraction_disordered\": %.2f,\n  \"has_clash\": %.1f,\n  \"mean_plddt\": %.2f\n}\n",
-            fractionDisordered, hasClash ? 1.0 : 0.0, meanPlddt);
+    // Keep Nucleo's summary scores precise enough to recover its ranking.
+    bool rna = std::isfinite(ptmRna);
+    if (std::isfinite(iptm)) fprintf(f, "  \"iptm\": %.*f,\n", rna ? 9 : 2, iptm);
+    if (rna) {
+      fprintf(f, "  \"ptm\": %.9g,\n  \"ranking_score\": %.17g,\n  \"ptm_rna\": %.9g,\n", ptm, ranking, ptmRna);
+    } else fprintf(f, "  \"ptm\": %.2f,\n  \"ranking_score\": %.2f,\n", ptm, ranking);
+    fprintf(f, "  \"fraction_disordered\": %.2f,\n  \"has_clash\": %.1f,\n  \"mean_plddt\": %.*f\n}\n",
+            fractionDisordered, hasClash ? 1.0 : 0.0, rna ? 7 : 2, meanPlddt);
   }
   fclose(f);
 }
