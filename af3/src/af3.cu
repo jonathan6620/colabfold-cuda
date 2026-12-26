@@ -16,6 +16,9 @@
 // AF3's trunk at 988 tokens 4,752 -> 4,694 ms on an A100; on a 100 KB SM, where two blocks seat, they stalled on
 // global loads (long-scoreboard 1.2 -> 3.4 a warp-issue) and cost the same trunk 5% (RTX PRO 6000: 2,750 -> 2,896 ms)
 #define LN_VEC_MIN_K (LF_SM_SMEM >= (164 << 10) ? 2 : 8)
+#ifdef NUCLEO_BF16
+#include "nucleo/nucleo_precision.cuh"
+#endif
 #include "trunk.cuh"
 #include "atom.cuh"
 #include "diffusion.cuh"
@@ -159,6 +162,24 @@ static void applyNativeSampler(const std::string& family, bool setUpdate, bool s
   if (name == "chai1") CHAI_SECOND_ORDER = true;
 }
 
+#ifdef NUCLEO_BF16
+// A fatal backend error must notify the internal batch client before exiting.
+[[noreturn]] void nucleo_precision::fail(const std::exception& e) {
+  fprintf(stderr, "Nucleo BF16 error %s\n", e.what());
+  lfExit(1);
+}
+
+static bool bf16Overrides(const DiffusionOptions& d) {
+  return d.given || !d.motifFile.empty() || SAMPLER_SIGMA_MAX != 0 || CHAI_SECOND_ORDER ||
+         lfmath::allowApprox() || processSettingsHeld().fp8Asked;
+}
+
+static int bf16Usage() {
+  fprintf(stderr, "--nucleo-bf16 requires --nucleo-rng-blocks=1024 and fixed recycles. Omit --f32, --fp8, --approx, --serve, --server, sampler overrides and loaded embeddings.\n");
+  return 1;
+}
+#endif
+
 static int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --weights=<dir> --family=<model> [--out=fold.pdb]\n"); return 1; }
   // the big-input paths when 18x the f32 pair does not fit the room (common.cuh, shortPair)
@@ -176,6 +197,13 @@ static int foldMain(int argc, char** argv) {
                     { "msaatt.", "tr." }, { "msaatt.", "opm." }, { "st.", "tr." } };
   // the MSA rows a trunk pass reads at most: AlphaFold 3's num_msa, which every model of its lineage keeps (Boltz-2
   // subsamples to 1024 too); the featuriser's --max-msa sets fewer, and more is refused (runInput)
+#ifdef NUCLEO_BF16
+  int rngBlocks = 0;
+  bool useBf16 = false;
+  constexpr char rngFlag[] = "--nucleo-rng-blocks=";
+#else
+  constexpr bool useBf16 = false;
+#endif
   int msaCap = 1024;            // (a family's own where its dialect says: msaDepth, set once the input is read)
   bool fast = false, profile = false; int steps = 200, recycles = 3, samples = 1; double recycleTolerance = 0;   // 3 recycles: the page's default
   DiffusionOptions diffusion;     // --schedule=geometric, --update=exponential, --no-churn (sampler.cuh)
@@ -204,6 +232,17 @@ static int foldMain(int argc, char** argv) {
     if (!f32) fast = DIFF_HALF = ATOM_HALF = CONF_HALF = F32_TF32 = true; }
   for (int i = 2; i < argc; ++i) {
     if (!strcmp(argv[i], "--f32")) {}   // (above)
+#ifdef NUCLEO_BF16
+    else if (!strcmp(argv[i], "--nucleo-bf16")) {
+      if (useBf16) { fprintf(stderr, "Duplicate BF16 flag\n"); return 1; }
+      useBf16 = true;
+    }
+    else if (!strncmp(argv[i], rngFlag, sizeof(rngFlag) - 1)) {
+      if (!nucleo::parseRngBlocks(argv[i] + sizeof(rngFlag) - 1, rngBlocks)) {
+        fprintf(stderr, "Pass --nucleo-rng-blocks once with an integer from 1 to 65535\n"); return 1;
+      }
+    }
+#endif
     else if (!strcmp(argv[i], "--stages")) STAGES = true;
     else if (!strcmp(argv[i], "--fold")) {}    // (accepted: every fold folds - the worker, the gates and the standalone pass it)
     else if (!strcmp(argv[i], "--profile")) profile = true;
@@ -250,6 +289,22 @@ static int foldMain(int argc, char** argv) {
       (lf::unscored(confidenceMode) && mg::WORLD > 1)) {
     fprintf(stderr, "--confidence requires diffusion sampling and --confidence=none requires one GPU\n"); return 1;
   }
+#ifdef NUCLEO_BF16
+  if (rngBlocks && (family != "nucleo1" || mg::WORLD != 1 || embeddingsOnly)) {
+    fprintf(stderr, "--nucleo-rng-blocks requires a single-GPU Nucleo fold\n"); return 1;
+  }
+  if (rngBlocks && !useBf16) {
+    fprintf(stderr, "--nucleo-rng-blocks requires --nucleo-bf16\n"); return 1;
+  }
+  if (useBf16 && (!fast || rngBlocks != 1024 || recycleTolerance > 0 || bf16Overrides(diffusion)))
+    return bf16Usage();
+  nucleo_precision::useCdist = useBf16;
+  if (useBf16) {
+    // The trunk casts at the release's BF16 boundaries. Diffusion and confidence use TF32.
+    fast = DIFF_HALF = ATOM_HALF = CONF_HALF = false;
+    F32_TF32 = true;
+  }
+#endif
   if (pairFp32 && !embeddingsOnly) {
     fprintf(stderr, "--pair-precision=fp32 requires --embeddings-only\n"); return 1;
   }
@@ -321,7 +376,25 @@ static int foldMain(int argc, char** argv) {
   if (!bundleDir.empty())                           // the weights read as published, through the family's weight walk
     M.loadBundle(bundleDir, "", [&](const std::map<std::string, std::vector<long long>>& shapes) {
       lf::weights::Shapes S; S.shape = shapes;
-      return lf::weights::af3WeightLines(family, S);
+      auto lines = lf::weights::af3WeightLines(family, S);
+#ifdef NUCLEO_BF16
+      // The standard converter folds these scales into the projection.
+      // Request the original slices too for the separate float32 operations.
+      if (useBf16) {
+        for (std::string stage : {"encoder", "decoder"}) {
+          std::string root = lf::weights::HEAD + "/diffusion_atom_transformer_" + stage + "/__layer_stack_no_per_layer/";
+          std::string dest = "exact." + stage + ".";
+          for (int i = 0; i < 3; ++i) {
+            std::string label = std::to_string(i);
+            lines.push_back("b " + dest + "scale." + label + " " + root + "pair_input_layer_norm/scale " +
+                            std::to_string(i * 16) + " 16");
+            lines.push_back("b " + dest + "projection." + label + " " + root + "pair_logits_projection/weights " +
+                            std::to_string(i * 64) + " 64");
+          }
+        }
+      }
+#endif
+      return lines;
     });
   // (its matrices stay resident as int8 codes and expand a layer at a time: plm/esm2.cuh)
   const int esmSeg = (int)M.segs.size();
@@ -639,6 +712,9 @@ static int foldMain(int argc, char** argv) {
   // (OpenDDE's own first: its structural tokens, ~2 a residue, are its peak, and asked second a probe past the card
   // was told the residues' limit, 3,562 on a 40 GB A100, where 3,392 is then refused by this one at ~1,829)
   const bool loadEmbeddings = !loadPairPath.empty();
+#ifdef NUCLEO_BF16
+  if (useBf16 && loadEmbeddings) return bf16Usage();
+#endif
   if (mg::WORLD == 1 && !openddeFits(tokens, fast)) return 1;
   if (mg::WORLD == 1 && !foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"),
                                   !saveEmbeddings && !loadEmbeddings && pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16))) return 1;
@@ -649,6 +725,21 @@ static int foldMain(int argc, char** argv) {
     fprintf(stderr, "--save-plm-embeddings requires one local Chai-1 protein job with its ESM2 tower\n");
     return 1;
   }
+#ifdef NUCLEO_BF16
+  nucleo::Inputs rna;
+  if (useBf16) {
+    if (bf16Overrides(diffusion) || recycleTolerance > 0) return bf16Usage();
+    if (tokens < 1 || tokens > 512 || (int)M.meta("batch.dense") != 24 ||
+        !M.has("batch.predDenseAtomMask") || M.len("batch.predDenseAtomMask") != (size_t)tokens * 24) {
+      fprintf(stderr, "Nucleo BF16 needs 1 to 512 RNA tokens with 24 dense atom slots\n"); return 1;
+    }
+    if (seedList.empty() || !std::all_of(seedList.begin(), seedList.end(), [](uint64_t s){ return s <= UINT32_MAX; }) ||
+        !rna.start(seedList.front(), rngBlocks)) {
+      fprintf(stderr, "--nucleo-bf16 requires canonical RNA and 32-bit seeds\n"); return 1;
+    }
+    printf("nucleo1: release RNA conformers, first seed %llu\n", (unsigned long long)seedList.front());
+  }
+#endif
   float* tfDev = buildTargetFeat(savePlm ? out : "");
   int tfWidth = (int)M.meta("trunk.embedder.targetFeatWidth");
   F32_TF32 = tf32;
@@ -775,7 +866,7 @@ static int foldMain(int argc, char** argv) {
   // an AF3 dump - every seed's trunk is the same trunk, and it is run once for all of them as before.
   std::vector<std::vector<uint64_t>> seedGroups;
   // (several GPUs keep one trunk: their ranks are dealt out of the trunk's pair once it is done - not yet a trunk a seed)
-  if (!loadEmbeddings && (t.drawn || mcPossible) && mg::WORLD == 1) for (uint64_t s : seedList) seedGroups.push_back({ s });
+  if (!loadEmbeddings && (t.drawn || mcPossible || useBf16) && mg::WORLD == 1) for (uint64_t s : seedList) seedGroups.push_back({ s });
   else seedGroups.push_back(seedList);
   const int G = (int)seedGroups.size();
   if (G > 1) printf("trunk: one a seed (%d seeds), each drawing its own MSA rows\n", G);
@@ -810,6 +901,16 @@ static int foldMain(int argc, char** argv) {
       diffMs = confMs = trunkMs = 0; bestScore = -1e30; best = 0; bestSeed = seedList[0]; bestSS = StructureScores{ false, 0.0 };
       conf = ConfidenceOut{}; x.clear(); bestContact.clear(); bestPath.clear(); ranking.clear();
     }
+#ifdef NUCLEO_BF16
+    if (gi > 0 && rna.active) {
+      if (!rna.start(seedGroups[gi][0], rngBlocks)) { fprintf(stderr, "nucleo1: expected a 32-bit seed\n"); return 1; }
+      F32_TF32 = false;
+      float* fresh = buildTargetFeat();
+      F32_TF32 = tf32;
+      CK(cudaMemcpyAsync(t.targetFeat, fresh, (size_t)t.n * t.F * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+      releaseScratch({ "targetFeat.encoder.", "enc.", "apl." });
+    }
+#endif
     if (gi > 0 || pvRedo || t.p16 != want16) {   // a fresh fold (or seed, or a group run again): the trunk restarts from zero recycled state
       size_t pp = (size_t)t.n * t.n * t.C;
       if (!t.pair && !want16) t.pair = dalloc(pp);     // (left parked by the last fold)
@@ -890,6 +991,10 @@ static int foldMain(int argc, char** argv) {
       passesRun = pass + 1;
       return true;
     };
+#ifdef NUCLEO_BF16
+    nucleo_precision::Source bfSource{};
+    int bfAtoms = 0;
+#endif
     if (loadEmbeddings) {
       if (!readNpyToDevice(loadSinglePath, t.single, {(size_t)t.n, (size_t)t.Cs}) ||
           !readNpyToDevice(loadPairPath, t.pair, {(size_t)t.n, (size_t)t.n, (size_t)t.C}))
@@ -903,6 +1008,31 @@ static int foldMain(int argc, char** argv) {
     SCRATCH_DIRECT = shortPair((size_t)t.n * t.n, t.C);
     LEVER_FLOOR = SCRATCH_DIRECT ? blockedTriBFloor(t.n, t.C, fast) : 0;
     ROOM_ANSWERED.clear();     // (a fold's own eager answers only: a resident server's last job asked on another card state)
+#ifdef NUCLEO_BF16
+    nucleo_precision::Run* bfRun = nullptr;
+    if (useBf16) {
+      if (!rna.active || !t.native || t.p16 || t.mcOn || t.n != tokens ||
+          t.F != 447 || t.C != 128 || t.Cs != 384 || t.Cm != 64 ||
+          !M.has("trunk.pairformerBlocks.47.singleTransition.transition2") ||
+          STREAM != cudaStreamPerThread || trunkOracle || M.has("batch.contactMap")) {
+        fprintf(stderr, "BF16 needs canonical RNA with at most 512 tokens, no contact constraints and one GPU\n");
+        return 1;
+      }
+      const float* mask = M.f("batch.predDenseAtomMask");
+      int atoms = (int)std::count(mask, mask + (size_t)t.n * 24, 1.f);
+      bfAtoms = atoms;
+      bfSource = {
+        [](const char* k) { return M.has(k); },
+        [](const char* k, size_t n, bool integer) -> const void* {
+          if (!M.has(k) || M.len(k) != n) return nullptr;
+          if (integer) return Idev(k);
+          return W(k);
+        }};
+      bfRun = nucleo_precision::start(bfSource,t.n,atoms,t.targetFeat);
+      printf("nucleo1: BF16 trunk %d tokens %d atoms %d passes TF32 distance\n",
+             t.n, atoms, lastPass + 1);
+    }
+#endif
     bool recycledEagerly = false, graphRefused = false;     // (a capture is sized by an eager recycle pass before it)
     for (int pass = 0; pass <= lastPass; ++pass) {
       // 🔴 THE PASS COUNTER FROM THE LOOP, NOT FROM embed(): embed() advances t.pass on the host, and a replayed graph runs
@@ -912,6 +1042,18 @@ static int foldMain(int argc, char** argv) {
       // fp32) the trunk was 1e-6 through pass 4 and 7.5e-2 at pass 5 (2026-12-05)
       t.pass = pass;
       opm0::pass(t, pass, lastPass);
+#ifdef NUCLEO_BF16
+      if (bfRun) {
+        // The row count and permutation precede diffusion on the release's streams.
+        if (t.P > 0) {
+          auto rows = rna.rows.select(rna.gpu, t.P, t.Smax);
+          if (t.drawn) fillMsaRows(t, rows);
+        }
+        nucleo_precision::update(bfRun,pass+1,t.S,t.msaRows,t.deletion,t.single,t.pair);
+        afterPass(pass);
+        continue;
+      }
+#endif
       drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
       if (pass == 0) {
         // (the first pass sizes the capture too - merge review R04: the graph from the second pass, not the third, on every
@@ -956,6 +1098,10 @@ static int foldMain(int argc, char** argv) {
       afterPass(pass); if (converged(pass)) break;
     }
     TRI_PROD8.end();
+
+#ifdef NUCLEO_BF16
+    nucleo_precision::finish(bfRun);
+#endif
     if (trunkGraph) CK(cudaGraphExecDestroy(trunkGraph));
     CK(cudaDeviceSynchronize());
     if (t.opm0Have || t.opm0U) { releaseScratch({ "keep894." }); SCRATCH_ASKED.erase("keep894.u"); SCRATCH_ASKED.erase("keep894.ln"); t.opm0U = nullptr; t.opm0Ln = nullptr; opm0::reset(t); }
@@ -1171,6 +1317,9 @@ static int foldMain(int argc, char** argv) {
     DiffusionFold df;
     const bool pairParked = !structural && dP == nullptr;
     auto prepare = [&] {
+#ifdef NUCLEO_BF16
+    if (useBf16) return;
+#endif
     df = prepareDiffusion(dS, dP, dTf, dSeq, nD, structural ? st.pair16 : TRUNK_PAIR16);
     // (several GPUs, the diffusion run whole on each: the gathered pair is read by nothing past its preparation - the
     // confidence head reads this rank's slab - so it goes now, not parked to the host where the card is short: on 8
@@ -1219,6 +1368,10 @@ static int foldMain(int argc, char** argv) {
     if (runs.size() > perBatch && !sharded(t) && mg::WORLD == 1 &&
         lever("diff.batchAll", (runs.size() - perBatch) * (size_t)8192 * nD * dense))
       perBatch = runs.size();
+#ifdef NUCLEO_BF16
+    // The release consumes the RNG streams one diffusion chunk at a time.
+    if (useBf16) perBatch = rna.chunk;
+#endif
     if (sharded(t) && runs.size() > 10) { fprintf(stderr, "a sharded pair: ten seed x sample runs at most yet\n"); return 1; }
     for (size_t c0 = 0; c0 < runs.size(); c0 += perBatch) {
     const size_t cn = std::min(perBatch, runs.size() - c0);
@@ -1247,6 +1400,12 @@ static int foldMain(int argc, char** argv) {
     NS = (int)mySeeds.size();
     // --motif=<file>: "<token> <atom> <x> <y> <z>" lines, each named atom of that token found among its dense slots
     DiffusionOptions dopt = diffusion;
+#ifdef NUCLEO_BF16
+    if (useBf16) {
+      dopt.geometric = dopt.exponential = false;
+      dopt.rna = &rna;
+    }
+#endif
     if (!dopt.motifFile.empty()) {
       if (structural) { fprintf(stderr, "--motif: not on a model with structural tokens\n"); return 1; }
       std::ifstream mf(dopt.motifFile);
@@ -1281,9 +1440,27 @@ static int foldMain(int argc, char** argv) {
       TAP().reserve(FrameStreamer::planned(steps), mask.size() * 3 * 4);
       frames.start(framesDir, mask.size() * 3, steps, structural ? M.i("structural.residueAtomGather") : nullptr);
     }
+#ifdef NUCLEO_BF16
+    nucleo_precision::Diffusion* bfSampler = nullptr;
+    if (useBf16)
+      bfSampler = nucleo_precision::begin(bfSource, nD, bfAtoms, NS, dS, dP, dTf);
+#endif
     std::vector<float> xs = NS ? sample(steps, mySeeds, mask, [&](const float* noisy, float tHat, const float* dLevel) {
+#ifdef NUCLEO_BF16
+      if (bfSampler) return nucleo_precision::denoise(bfSampler, noisy, dLevel);
+#endif
       return (const float*)denoiseStep(df, noisy, tHat, dLevel);
-    }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) { precomputeConditioning(df, levels); }, dopt, &df) : std::vector<float>();
+    }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) {
+      // The full schedule needs several hundred MiB for long RNA inputs.
+      // Use the existing per-step conditioning path on small cards, keeping all five draws together.
+#ifdef NUCLEO_BF16
+      if (useBf16) return;
+#endif
+      precomputeConditioning(df, levels);
+    }, dopt, &df) : std::vector<float>();
+#ifdef NUCLEO_BF16
+    nucleo_precision::close(bfSampler);
+#endif
     if (NS && xs.empty()) return 1;
     if (dealt) {
       const size_t per = mask.size() * 3;
@@ -1649,7 +1826,7 @@ static int foldMain(int argc, char** argv) {
       SampleDone* dp = d.get(); done.push_back(std::move(d));
       auto kOrder = k == 0 ? std::move(orderOut) : nullptr;
       const bool failThrows = lfdone::failThrows || !lfdone::path.empty();
-      hostWork.push_back(std::async(std::launch::async, [dp, slot, many, detail, n = t.n, dense, &contact, contactText, &inputAtoms, cn,
+      hostWork.push_back(std::async(std::launch::async, [dp, slot, many, detail, useBf16, n = t.n, dense, &contact, contactText, &inputAtoms, cn,
                                                          kOrder = std::move(kOrder), atomOrder, failThrows,
                                                          scores = structural ? std::future<StructureScores>() : std::move(scoring[k]),
                                                          ids = chainNames()]() mutable {
@@ -1695,7 +1872,7 @@ static int foldMain(int argc, char** argv) {
             writeConfidences(dp->path, atomOrder.get(), n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
                              dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
                              contactText.valid() ? &contactText.get() : nullptr, paeText.valid() ? paeText.get() : std::vector<std::string>{},
-                             dp->ck.ptmRna, detail);
+                             dp->ck.ptmRna, detail, useBf16);
           structure.get();
         } catch (...) { if (kOrder) kOrder->set_exception(std::current_exception()); throw; }
       }));
@@ -1808,7 +1985,7 @@ static int foldMain(int argc, char** argv) {
     if (out != "/dev/null" && (bestStem.empty() || !copyWhole(bestStem + "_summary_confidences.json", native(stem + "_summary_confidences.json")) ||
                                (detail && !copyWhole(bestStem + "_confidences.json", native(stem + "_confidences.json")))))
       writeConfidences(native(out), order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
-                       conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered, nullptr, {}, conf.ptmRna, detail);
+                       conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered, nullptr, {}, conf.ptmRna, detail, useBf16);
     if (many) printf("  best: seed %llu sample %d\n", (unsigned long long)bestSeed, best);
     }
     if (STAGES) {
@@ -1937,6 +2114,11 @@ static int foldMain(int argc, char** argv) {
       framesDir.clear(); affinityChain.clear(); fastAffinity = false;
       bool jobSeed = false, jobSeeds = false, jobDefaults = false, jobModelDefaults = false, jobNativeSampler = false, setR = false, setS = false, setSteps = false, setUpdate = false, setSchedule = false, setMsaDraw = false; seed = seedArg; seedsArg = seedsArg0;
       for (auto& f : flags) {
+#ifdef NUCLEO_BF16
+        if (useBf16 && (f == "--f32" || f == "--exact" ||
+                        (!f.compare(0, 20, "--recycle-tolerance=") && atof(f.c_str() + 20) > 0)))
+          return bf16Usage();
+#endif
         if (!f.compare(0, 6, "--out=")) out = f.substr(6);
         else if (!f.compare(0, 10, "--samples=")) { if (!samplesFlag(f.c_str() + 10, samples)) return 1; setS = true; }
         else if (!f.compare(0, 8, "--steps=")) { if (!lf::intFlag("--steps", f.c_str() + 8, steps, 1, 100000)) return 1; setSteps = true; }
@@ -2035,6 +2217,17 @@ static int foldMain(int argc, char** argv) {
 // `af3 <featurised dir> ...` and `af3 - --serve=<dir>` as before
 int main(int argc, char** argv) {
   lfmath::MANAGED = true;
+
+#ifdef NUCLEO_BF16
+  // Reject public serving at the command boundary. The one-shot batch frontend
+  // adds its own private --serve directory when it later calls foldMain.
+  bool bf16Requested = false, externalServe = false;
+  for (int i = 1; i < argc; ++i) {
+    bf16Requested |= !strcmp(argv[i], "--nucleo-bf16");
+    externalServe |= !strncmp(argv[i], "--serve=", 8) || !strncmp(argv[i], "--server=", 9);
+  }
+  if (bf16Requested && externalServe) return bf16Usage();
+#endif
   processSettings(argc, argv);      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
   haccFlag() = lfmath::allowApprox();
   // --score-pdb=FILE scores a structure and folds nothing: straight to it, past the job front end (which would ask for a job)

@@ -10,6 +10,9 @@
 #include "rigidpolar.cuh"   // rigidAlignPolarK: the same alignment without the float64 per-atom sums and the serial Jacobi (Hopper)
 #include "../../cpp/structure.h"   // (chainLabel: the job's chain ids)
 #include "frames.cuh"
+#ifdef NUCLEO_BF16
+#include "nucleo/nucleo_sampler.cuh"
+#endif
 #include <random>
 #include <condition_variable>
 #include <deque>
@@ -861,6 +864,9 @@ struct DiffusionOptions {
   double stepScale = 0;        // --step-scale=S: the step's scale (0: the model's own - AF3's 1.5, chai-1's 2)
   bool scheduleGiven = false;  // --schedule= said (chai-1's default schedule is its own, not the geometric one)
   bool given = false;          // a flag set one
+#ifdef NUCLEO_BF16
+  nucleo::Inputs* rna = nullptr;  // a single Nucleo seed, all samples together
+#endif
   // 🔴 MOTIF INPAINTING ON THE ANSWER (--motif=<file>, 2026-10-30): each step's denoised estimate has the listed atoms
   // replaced by their target coordinates, the target rigidly fitted onto the estimate's own atoms first (so the motif
   // keeps its internal geometry and the fold chooses where it sits); the noisy walk then steps toward that. Lines of
@@ -1008,8 +1014,14 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     for (size_t i = 0; i < M.len("batch.seqMask"); ++i) real += sm[i] > 0;
     if ((double)real > M.meta("trunk.dialect.samplerGammaTokenCutoff")) gamma0 = 0;
   }
-  std::vector<float> rot((size_t)steps * ns * 12), tHats(steps);
-  for (int k = 0; k < ns; ++k) {
+#ifdef NUCLEO_BF16
+  const bool rna = opt.rna != nullptr;
+  if (rna) nucleo::schedule(levels, sigmaMin, sigmaMax, rho);
+#else
+  constexpr bool rna = false;
+#endif
+  std::vector<float> rot(rna ? 0 : (size_t)steps * ns * 12), tHats(steps);
+  if (!rna) for (int k = 0; k < ns; ++k) {
     Normal normal(seeds[k]);
     for (int s = 0; s < steps; ++s) {
       double v0[3] = {normal(), normal(), normal()}, v1[3] = {normal(), normal(), normal()};
@@ -1027,26 +1039,39 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     }
   }
   float* dX = scratch<float>("sample.x", all3);
-  uint64_t* dSeeds = scratch<uint64_t>("sample.seeds", ns);
-  CK(cudaMemcpyAsync(dSeeds, seeds.data(), ns * 8, cudaMemcpyHostToDevice, STREAM));
-  initialNoiseK<<<blocks(all3), 256, 0, STREAM>>>(dX, n3, dSeeds, (float)levels[0], all3);
-  float* dRot = scratch<float>("sample.rot", rot.size());
-  CK(cudaMemcpyAsync(dRot, rot.data(), rot.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+  uint64_t* dSeeds = nullptr;
+  float* dRot = nullptr;
+#ifdef NUCLEO_BF16
+  nucleo::Sampler sampler;
+  if (rna) sampler.begin(*opt.rna, mask, ns, steps, (float)levels[0], dX);
+  else
+#endif
+  {
+    dSeeds = scratch<uint64_t>("sample.seeds", ns);
+    CK(cudaMemcpyAsync(dSeeds, seeds.data(), ns * 8, cudaMemcpyHostToDevice, STREAM));
+    initialNoiseK<<<blocks(all3), 256, 0, STREAM>>>(dX, n3, dSeeds, (float)levels[0], all3);
+    dRot = scratch<float>("sample.rot", rot.size());
+    CK(cudaMemcpyAsync(dRot, rot.data(), rot.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+  }
   float* dMask = scratch<float>("sample.mask", atoms);
   CK(cudaMemcpyAsync(dMask, mask.data(), atoms * sizeof(float), cudaMemcpyHostToDevice, STREAM));
   float* dNoisy = scratch<float>("sample.noisy", all3); float* dC = scratch<float>("sample.centroid", 3 * ns);
+#ifdef NUCLEO_BF16
+  if (rna) CK(cudaMemsetAsync(dNoisy, 0, all3 * sizeof(float), STREAM));
+#endif
   float* dPrev = opt.multistep ? scratch<float>("sample.prev", all3) : nullptr;
   if (dPrev) CK(cudaMemsetAsync(dPrev, 0, all3 * 4, STREAM));
   for (int s = 0; s < steps; ++s) {
     double previous = levels[s], level = levels[s + 1];
-    tHats[s] = (float)(previous * (1 + (level > gammaMin ? gamma0 : 0)));
+    double factor = 1 + (level > gammaMin ? gamma0 : 0);
+    tHats[s] = rna ? (float)previous * (float)factor : (float)(previous * factor);
   }
 #if CUDART_VERSION >= 12040
   // (the steps as a CUDA while loop, on a Hopper card: the host launches one graph for the whole diffusion)
   // CUDA 12.4+ conditional graph while-loops are supported on sm_80+ (Ampere and newer).
   // (a Hopper card alone: on a B200, RTX PRO 6000, L40S and A100 the loop's steps take 0-2% longer than the graphs launched one
   //  by one, and its centroid, summed 128 atoms at a time, moves the last digits - 100 cases, eight models, 200-1,000 tokens)
-  const bool loopPath = hopperKernels() && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
+  const bool loopPath = !rna && hopperKernels() && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
                         !realign && !opt.multistep && steps >= 2;
   // (a body of the loop takes `unroll` steps; the conditioning products are made a body's levels at a time - preGFill -
   // so the precompute, which onLevels can start, is told before it)
@@ -1222,6 +1247,10 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     // Zero nominal churn stays zero after tHat is rounded to float32.
     double injected = (level > gammaMin && gamma0 != 0)
         ? noiseScale * std::sqrt(std::max(0.0, tHat * tHat - previous * previous)) : 0.0;
+#ifdef NUCLEO_BF16
+    if (rna) sampler.augment(step - 1, (float)previous, (float)tHat, (float)noiseScale, dX, dNoisy, dC);
+    else
+#endif
     centroidAugmentNoiseK<<<ns, 1024, 0, STREAM>>>(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12,
                                                    dSeeds, (uint32_t)step, (float)injected, atoms, nullptr, pendingD, pendingCoef);
     pendingD = nullptr;
@@ -1245,10 +1274,18 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       multistepK<<<blocks(atoms * ns), 256, 0, STREAM>>>(dX, dNoisy, d, dPrev, dMask, dC,
                                                           dRot + (size_t)(step - 1) * ns * 12, (float)coef, (float)w,
                                                           atoms, atoms * ns);
-    else if (step < steps) { pendingD = d; pendingCoef = (float)coef; }     // (taken by the next step's centroid pass)
+#ifdef NUCLEO_BF16
+    else if (rna && !opt.exponential)
+      nucleo::updateK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, (float)tHat,
+                                                       (float)stepScale * ((float)level - (float)tHat), all3);
+#endif
+    else if (!rna && step < steps) { pendingD = d; pendingCoef = (float)coef; }     // (taken by the next step's centroid pass)
     else
       eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, (float)coef, all3);
   }
+#ifdef NUCLEO_BF16
+  if (rna) opt.rna->gpu = sampler.gpu;
+#endif
   return download(dX, all3);
 }
 
@@ -1420,7 +1457,7 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
                              double ptm, double iptm, double ranking, double meanPlddt,
                              bool hasClash, double fractionDisordered,
                              const std::vector<std::string>* contactText = nullptr, std::vector<std::string> paeText = {},
-                             double ptmRna = NAN, bool detail = true) {
+                             double ptmRna = NAN, bool detail = true, bool preciseRna = false) {
   std::string stem = pdbPath.size() > 4 && (pdbPath.substr(pdbPath.size() - 4) == ".pdb" ||
                                             pdbPath.substr(pdbPath.size() - 4) == ".cif")
     ? pdbPath.substr(0, pdbPath.size() - 4) : pdbPath;
@@ -1550,11 +1587,22 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
       fprintf(f, "]");
     }
     fprintf(f, "],\n");
-    if (std::isfinite(iptm)) fprintf(f, "  \"iptm\": %.2f,\n", iptm);
-    fprintf(f, "  \"ptm\": %.2f,\n  \"ranking_score\": %.2f,\n", ptm, ranking);
-    if (std::isfinite(ptmRna)) fprintf(f, "  \"ptm_rna\": %.2f,\n", ptmRna);   // (Nucleo's: pTM over the RNA tokens)
-    fprintf(f, "  \"fraction_disordered\": %.2f,\n  \"has_clash\": %.1f,\n  \"mean_plddt\": %.2f\n}\n",
-            fractionDisordered, hasClash ? 1.0 : 0.0, meanPlddt);
+#ifdef NUCLEO_BF16
+    // The writer may run on another thread. Carry the job's precision explicitly.
+    if (preciseRna && std::isfinite(ptmRna)) {
+      if (std::isfinite(iptm)) fprintf(f, "  \"iptm\": %.9f,\n", iptm);
+      fprintf(f, "  \"ptm\": %.9g,\n  \"ranking_score\": %.17g,\n  \"ptm_rna\": %.9g,\n", ptm, ranking, ptmRna);
+      fprintf(f, "  \"fraction_disordered\": %.2f,\n  \"has_clash\": %.1f,\n  \"mean_plddt\": %.7f\n}\n",
+              fractionDisordered, hasClash ? 1.0 : 0.0, meanPlddt);
+    } else
+#endif
+    {
+      if (std::isfinite(iptm)) fprintf(f, "  \"iptm\": %.2f,\n", iptm);
+      fprintf(f, "  \"ptm\": %.2f,\n  \"ranking_score\": %.2f,\n", ptm, ranking);
+      if (std::isfinite(ptmRna)) fprintf(f, "  \"ptm_rna\": %.2f,\n", ptmRna);   // (Nucleo's: pTM over the RNA tokens)
+      fprintf(f, "  \"fraction_disordered\": %.2f,\n  \"has_clash\": %.1f,\n  \"mean_plddt\": %.2f\n}\n",
+              fractionDisordered, hasClash ? 1.0 : 0.0, meanPlddt);
+    }
   }
   closeOut(f, stem + "_summary_confidences.json");
   if (writing.valid()) writing.get();

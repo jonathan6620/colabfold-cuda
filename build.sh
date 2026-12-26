@@ -300,13 +300,39 @@ for port in "${ports[@]}"; do
   [ "$port" != rfd4p ] || { extra=("$here"/ef2/src/*.cuh "$here"/cpp/rfd4p/src/*.h "$here"/cpp/rfd4p/featurise/*.cpp \
     "$here"/cpp/rfd4p/featurise/*.h "$here"/cpp/rfd4p/featurise/*.inc); \
     link=("$here/cpp/rfd4p/featurise/featurise.o"); linkstamp="$rfbin.stamp"; linkwant="$rfstamp"; linkpid="$rfpid"; }
+  bf_flags=(); bf_files=()
+  if [ "$port" = af3 ] && [ -n "${NUCLEO_BF16_PATH:-}" ]; then
+    # The launch layout is tied to the compiled normalization pair. A
+    # mixed-architecture binary would need a separate pair for each target.
+    case "$arch" in
+      sm_89)
+        bf_cc=89
+        norm0=3916c58199f5e3661fe6fa1377021dc6be87fbf7c10901f7e0e77ac0ed89c0c0
+        norm3=83b787abb4bb31c569ca967678deda5275dfbc573620d08a1c13f9680b32358b ;;
+      sm_120|sm_120a)
+        bf_cc=120
+        norm0=7904dcf65fa8f97039676199193e823349acd3b45be30e4c14066a2d9c9c03ce
+        norm3=9735a34839fbdc5feed5a47ec8ccfdb416f9a39a3001daad9af4f7f13b2d5230 ;;
+      *) echo "Nucleo BF16 needs a single target: --archs=89 or --archs=120" >&2; exit 1 ;;
+    esac
+    bf=$(cd "$NUCLEO_BF16_PATH" && pwd -P)
+    for file in run_fmha.h libcue_ops.so norm0.cubin norm3.cubin; do
+      [ -s "$bf/$file" ] || { echo "Missing BF16 dependency $bf/$file" >&2; exit 1; }
+      bf_files+=("$bf/$file")
+    done
+    (cd "$bf" && printf '%s  norm0.cubin\n%s  norm3.cubin\n' "$norm0" "$norm3" | sha256sum -c --quiet -) ||
+      { echo "Nucleo BF16 normalization files do not match SM $bf_cc" >&2; exit 1; }
+    bf_files+=("$here"/af3/src/nucleo/*)
+    bf_flags=(-DNUCLEO_BF16 "-DNUCLEO_BF16_CC=$bf_cc" -I"$bf" "-DNORM_PATH=\"$bf\"")
+    link+=(-L"$bf" -lcue_ops -lcuda -Xlinker -rpath -Xlinker "$bf")
+  fi
   mapfile -t inc_files < <(includes "$here/$port"/src/*.cu ${extra[@]+"${extra[@]}"})
   # (and the featuriser object the port links, by its stamp)
   objstamp=""; [ ${#link[@]} = 0 ] || objstamp="$linkwant"
   # (the compiler's own target flags too: an H100's own build and --archs=90a share a name, sm_90a, and only the second
   # carries PTX for a newer card)
-  stamp="$arch $archflags ${ptxsplit[*]+${ptxsplit[*]}} $objstamp splitdefault $rpath_dir ${cupti[*]+${cupti[*]}} $define_key $(cat "$here/$port"/src/*.cu* ${extra[@]+"${extra[@]}"} "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/af3/src/*.h "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp \
-    ${inc_files[@]+"${inc_files[@]}"} | sha256sum | cut -c1-16)"
+  stamp="$arch $archflags ${ptxsplit[*]+${ptxsplit[*]}} $objstamp splitdefault ${bf_flags[*]+"${bf_flags[*]}"} $rpath_dir ${cupti[*]+${cupti[*]}} $define_key $(cat "$here/$port"/src/*.cu* ${extra[@]+"${extra[@]}"} "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/af3/src/*.h "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp \
+    ${inc_files[@]+"${inc_files[@]}"} ${bf_files[@]+"${bf_files[@]}"} | sha256sum | cut -c1-16)"
   # A header found via -I or CPATH can change outside the quoted-include walk above.
   # An incremental binary must not satisfy a subsequent ordinary build's ready check.
   [ -z "$incremental" ] || stamp="incremental $stamp"
@@ -319,6 +345,9 @@ for port in "${ports[@]}"; do
   # (a port's other src/*.cu - af2's fp8pair.cu - compiled as units of their own and linked: a kernel's code depends on the
   # size of the unit it is compiled in, af2/src/fp8pair.cuh)
   others=(); for x in "$here/$port"/src/*.cu; do [ "$(basename "$x")" = "$port.cu" ] || others+=("$x"); done
+  if [ "${#bf_flags[@]}" -gt 0 ]; then
+    others+=("$here"/af3/src/nucleo/{nucleo_draw,nucleo_precision}.cu)
+  fi
   # (msap and bioemu2 run ef2's trunk, whose e4m3 triangle kernels are a unit of ef2's own - fp8tri.cu - linked in too)
   case "$port" in msap|bioemu2) others+=("$here/ef2/src/fp8tri.cu") ;; esac
   # (af2 links omm's relax - AlphaFold2's amber relax, cf-af2 --relax - as a unit of its own: the CUDA backend in
@@ -332,14 +361,17 @@ for port in "${ports[@]}"; do
       subpids=(); cores=$(nproc 2>/dev/null || echo 2)
       compile_obj "$out.o" "src/$port.cu" $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} \
         --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} \
-        ${defines[@]+"${defines[@]}"} >> "$log" 2>&1 & subpids+=($!)
+        ${defines[@]+"${defines[@]}"} ${bf_flags[@]+"${bf_flags[@]}"} >> "$log" 2>&1 & subpids+=($!)
       for x in ${others[@]+"${others[@]}"}; do
         while [ "$(jobs -rp | wc -l)" -ge "$cores" ]; do sleep 0.2; done
         inc=(); [ "$(basename "$x")" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax")
         # (their shared state a thread's own, as cf-af2 has it for --multi: af2.cu's LF_TLS)
         case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local) ;; esac
+        # Preserve the release math for Gaussian draws, noise levels and the BF16 backend.
+        math="$fast"
+        case "$x" in */af3/src/nucleo/*) math=""; inc+=("${bf_flags[@]}") ;; esac
         compile_obj "$out.$(basename "$x" .cu).o" "$x" $prio nvcc -O1 -std=c++17 $archflags \
-          ${ptxsplit[@]+"${ptxsplit[@]}"} --default-stream per-thread $fast \
+          ${ptxsplit[@]+"${ptxsplit[@]}"} --default-stream per-thread $math \
           ${cupti[@]+"${cupti[@]}"} ${defines[@]+"${defines[@]}"} ${inc[@]+"${inc[@]}"} >> "$log" 2>&1 & subpids+=($!)
       done
       subok=0; for sp in "${subpids[@]}"; do wait "$sp" || subok=1; done; [ $subok = 0 ]

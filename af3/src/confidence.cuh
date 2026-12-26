@@ -1022,18 +1022,28 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   int bins = (int)(lenW(P + ".distogramFeatProject") / C);
   int* binOf = scratch<int>("conf.bin", pairs); float* sqOf = scratch<float>("conf.sq", pairs);
   const bool chai = M.flag("trunk.dialect.chaiConfidence");     // chai-1's 16-bin distance embedding, unmasked
-  if (bins != (chai ? 16 : caDgram ? 40 : 39)) { fprintf(stderr, "confidence distogram has %d bins\n", bins); lfExit(1); }
-  confidenceBinK<<<blocks(pairs), 256, 0, STREAM>>>(pseudoBeta, n, bins, 3.25f, 50.75f, caDgram, binOf, sqOf, chai);
-  if (useDirect128) {
-    confidencePairInitDirect128K<<<blocks(pairs * 32), 256, 0, STREAM>>>(pair, trunkPair, left, right, binOf, sqOf,
-      pairMask, W(P + ".distogramFeatProject"), Wopt(P + ".distanceFeatProject"), n, caDgram, chai);
-    if (trunkPairRead) trunkPairRead();
-  } else {
-    size_t initGrid = (C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C);
-    if (p16) confidencePairInitK<P16><<<blocks(initGrid), 256, 0, STREAM>>>(pair, left, right, binOf, sqOf, pairMask,
-      W(P + ".distogramFeatProject"), n, C, Wopt(P + ".distanceFeatProject"), caDgram, chai);
-    else confidencePairInitK<<<blocks(initGrid), 256, 0, STREAM>>>(pair, left, right, binOf, sqOf, pairMask,
-      W(P + ".distogramFeatProject"), n, C, Wopt(P + ".distanceFeatProject"), caDgram, chai);
+#ifdef NUCLEO_BF16
+  if (nucleo_precision::useCdist) {
+    if (p16 || C!=128 || bins!=39 || caDgram || chai || STREAM!=cudaStreamPerThread) {
+      fprintf(stderr,"Nucleo confidence layout mismatch\n"); lfExit(1);
+    }
+    nucleo_precision::confidence(pseudoBeta,pair,left,right,W(P+".distogramFeatProject"),W(P+".distanceFeatProject"),n);
+  } else
+#endif
+  {
+    if (bins != (chai ? 16 : caDgram ? 40 : 39)) { fprintf(stderr, "confidence distogram has %d bins\n", bins); lfExit(1); }
+    confidenceBinK<<<blocks(pairs), 256, 0, STREAM>>>(pseudoBeta, n, bins, 3.25f, 50.75f, caDgram, binOf, sqOf, chai);
+    if (useDirect128) {
+      confidencePairInitDirect128K<<<blocks(pairs * 32), 256, 0, STREAM>>>(pair, trunkPair, left, right, binOf, sqOf,
+        pairMask, W(P + ".distogramFeatProject"), Wopt(P + ".distanceFeatProject"), n, caDgram, chai);
+      if (trunkPairRead) trunkPairRead();
+    } else {
+      size_t initGrid = (C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C);
+      if (p16) confidencePairInitK<P16><<<blocks(initGrid), 256, 0, STREAM>>>(pair, left, right, binOf, sqOf, pairMask,
+        W(P + ".distogramFeatProject"), n, C, Wopt(P + ".distanceFeatProject"), caDgram, chai);
+      else confidencePairInitK<<<blocks(initGrid), 256, 0, STREAM>>>(pair, left, right, binOf, sqOf, pairMask,
+        W(P + ".distogramFeatProject"), n, C, Wopt(P + ".distanceFeatProject"), caDgram, chai);
+    }
   }
   if (hasW(P + ".inputSingleNormScale")) {
     // the trunk single clamped to +-512 and LayerNormed before any use (protenix2)
