@@ -496,6 +496,9 @@ static int foldMain(int argc, char** argv) {
     startedAfresh = false; LASTING_BYTES = 0;
     if (affinityPass) return;     // (the same job's second fold, in another precision: it follows the first in a new process too - CODEX)
     if (!LF_COLD_IF_TIGHT || !haveWeights || mg::WORLD > 1 || !anotherJobRan) { anotherJobRan = true; return; }
+    // Reclaim idle pages between RNA jobs. A shorter job's cached pages
+    // can otherwise consume the reserve as the next alignment loads.
+    if (smallNucleoCard()) { trimPool(); pages::trim(); }
     const double n = M.meta("batch.tokens"); double pair = n * n * M.meta("trunk.embedder.pairChannels") * 4;
     if (M.has("sbatch.tokens") && M.has("ddeConfidence.pairChannels")) {
       const double s = M.meta("sbatch.tokens"); pair = std::max(pair, s * s * std::max(M.meta("trunk.embedder.pairChannels"), M.meta("ddeConfidence.pairChannels")) * 4);
@@ -1368,6 +1371,13 @@ static int foldMain(int argc, char** argv) {
     // parked for them: the biases are worth more (8,192 tokens on the GH200: diffusion 82.4 -> 42.9 s with the pair
     // parked and the biases held, where the pair kept had left the biases a super block at a time)
     const size_t pairB = pairs * t.C * (TRUNK_PAIR16 ? 2 : 4), prepB = diffusionPrepBytes(pairs, t.n), biasB = diffusionBiasBytes(nD);
+    // A deep RNA alignment can leave the trunk's unused backing pages in the pool.
+    // The sampler needs driver allocations too. Return idle storage if its preparation
+    // would dip into the reserve, keeping the full schedule and all samples together.
+    if (smallNucleoCard() && pages::cardFree() < MEM_RESERVE + prepB + biasB) {
+      trimPool();
+      pages::trim();
+    }
     // ...the same preparation with every super block held instead of one made a step at a time: the held set is
     // biasB below, so the lazy one is not there to be asked for as well
     const size_t prepHeldB = diffusionPrepBytes(pairs, t.n, false);

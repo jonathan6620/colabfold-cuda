@@ -81,6 +81,12 @@ inline void plainTransition(float* x, size_t rows, int C, int factor, const std:
   }
 }
 
+// On a 6 GiB laptop the streamed conditioning and full noise schedule can each
+// exhaust the reserve. Keep the regular plans for larger cards and sharded folds.
+inline bool smallNucleoCard() {
+  return mg::WORLD == 1 && M.flag("trunk.dialect.rnaPtm") && cardBytes() <= ((size_t)8 << 30);
+}
+
 inline LF_TLS bool DIFF_HALF = false;     // the denoiser's transformer in f16 (set by --fast)
 struct Conditioning { float *single, *pair; };
 // Everything in the conditioning but the noise term is the same at every step; the pair is
@@ -319,6 +325,8 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
     int width = chai ? Czt + Cz : split ? 2 * Cz : relpe ? Czt + Cz : Czt + rel;
     // the pair features, normalised and projected in row chunks (whole, they were 9.3 GB at 2088)
     size_t per = std::max<size_t>(1, std::min(pairs, CHUNK / std::max(width, rel + Czt)));
+    // Limit the rows of the projections and their transition buffers together.
+    if (PAIR_CHUNK_SINK && smallNucleoCard()) per = std::min<size_t>(per, 32768);
     float* f2n = scratch<float>("dc.f2n", per * width);
     const bool streamed = (bool)PAIR_CHUNK_SINK;
     DCACHE.pair = streamed ? nullptr : scratch<float>("dc.pair", pairs * Cz);
@@ -6840,7 +6848,10 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   // every step's at once is steps x tokens rows - 1.8 GB at 100 steps and 2900 tokens - so where that does
   // not fit with room to spare each step makes its own (denoiseCore's !usePre path; a few small kernels)
   f.preSingle = f.preSnProj = nullptr;
-  if (!lever("diff.precompute", (size_t)S * n * (2 * Cs + perToken) * 4, { "pre.single", "pre.snProj", "pre.sn" })) {
+  // The two plainTransition calls reuse the same chunk of pt.xn (Cs),
+  // pt.wide (4*Cs) and pt.gated (2*Cs) while the schedule is resident.
+  const size_t aux = smallNucleoCard() ? std::min<size_t>((size_t)S * n, CHUNK / (4 * Cs)) * Cs * 7 * sizeof(float) : 0;
+  if (!lever("diff.precompute", (size_t)S * n * (2 * Cs + perToken) * 4 + aux, { "pre.single", "pre.snProj", "pre.sn" })) {
     releaseScratch({ "pre." }); f.usePre = false; return;
   }
   size_t nc = lenW(P + ".fourierWeight");
