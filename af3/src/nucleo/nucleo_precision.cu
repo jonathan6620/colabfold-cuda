@@ -108,7 +108,7 @@ __global__ void restoreRealK(const float* src, float* dst, int count) {
     dst[(j / 447) * 449 + layout(j % 447)] = src[j];
 }
 bool validMode(const char* mode) {
-  return mode && string(mode) == "window";
+  return mode && (string(mode) == "window" || string(mode) == "wide");
 }
 struct Diffusion {
   Native model;
@@ -118,7 +118,7 @@ struct Diffusion {
   fp::Step step;
   int n, atoms, ns;
   Real base, condition, output, noisy, levels;
-  bool wantWindow;
+  bool wantWindow, wantWide;
   Real scheduled;
   size_t cursor = 0;
   void setLevels(const float* values, size_t count) {
@@ -140,6 +140,9 @@ struct Diffusion {
                        cudaStreamPerThread));
     fprintf(stderr, "nucleo1: conditioning window %zu levels, %zu steps, %zu bytes\n",
             width, count, need);
+    step.wide = wantWide;
+    if (step.wide)
+      fprintf(stderr, "nucleo1: wide token projections 3072\n");
   }
   Real conditioning() {
     constexpr size_t width = fp::TokenWindow::width;
@@ -159,7 +162,7 @@ struct Diffusion {
   Diffusion(Source input, int tokens, int a, int count, const float* single, const float* trunkPair,
             const float* target, const char* mode)
       : model(input), net{model, context.h, tokens, {}}, embed(net, model, model, a), step(net, embed, count),
-        n(tokens), atoms(a), ns(count), wantWindow(mode && string(mode) == "window") {
+        n(tokens), atoms(a), ns(count), wantWindow(validMode(mode)), wantWide(mode && string(mode) == "wide") {
     check(n >= 1 && n <= 512 && ns >= 1 && ns <= 5 && single && trunkPair && target, "diffusion layout");
     Real tf(n * 449);
     ck(cudaMemsetAsync(tf.data(), 0, tf.size() * sizeof(float)));

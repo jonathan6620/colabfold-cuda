@@ -176,6 +176,7 @@ struct Step {
     return T + "superBlocks." + std::to_string(i / 4) + ".blocks." + std::to_string(i % 4) + ".";
   }
   TokenWindow window;
+  bool wide = false;
   void prefetch(Real s) {
     check(shareTokenCondition && s.size() == size_t(TokenWindow::width) * n * 384, "conditioning shape");
     window.single = s;
@@ -203,6 +204,7 @@ struct Step {
     for (int i = 0; i < 24; ++i) {
       const auto& bias = tokenBiases[i];
       Block b(t, false, n, samples, tokenKey(i));
+      b.wide = wide;
       if (window.index >= 0) {
         auto prepared = window.slice(i, n);
         b.step(x, s, bias, &prepared);

@@ -3,6 +3,28 @@
 #include "nucleo_pointwise.cuh"
 namespace nucbf {
 namespace fp {
+// One token projection emits Q, K, V and the gate in adjacent row segments.
+// Preserve the separate bias and scale roundings used by biasK and formatK.
+__global__ void wideQKVGK(const float* x, const float* bias, float* a, float* b, float* v, float* gate,
+                          int n, float scale, int count) {
+  int j = blockIdx.x * 256 + threadIdx.x;
+  if (j >= count)
+    return;
+  int row = j / 768, c = j % 768, src = row * 3072 + c;
+  int dst = ((row / n * 16 + c / 48) * n + row % n) * 48 + c % 48;
+  a[dst] = __fmul_rn(__fadd_rn(x[src], bias[c]), scale);
+  b[dst] = x[src + 768];
+  v[dst] = x[src + 1536];
+  gate[j] = 1.f / (1.f + expf(-x[src + 2304]));
+}
+__global__ void wideGateK(const float* x, float* y, int count) {
+  int j = blockIdx.x * 256 + threadIdx.x;
+  if (j < count) {
+    int src = (j / 1536) * 3072 + j % 1536;
+    float a = x[src];
+    y[j] = (a / (1.f + expf(-a))) * x[src + 1536];
+  }
+}
 __global__ void biasK(float* x, const float* b, int d, int count) {
   int j = blockIdx.x * 256 + threadIdx.x;
   if (j < count)
@@ -115,12 +137,32 @@ using AtomCondition = BlockCondition;
 struct Block {
   Net& t;
   bool local;
+  bool wide = false;
   int m, samples, channels, c, h, d, q, k, steps;
   string key;
   Block(Net& net, bool atom, int rows, int batch, string prefix)
       : t(net), local(atom), m(rows), samples(batch), channels(atom ? 128 : 768), c(atom ? 128 : 384),
         h(atom ? 4 : 16), d(channels / h), q(atom ? 32 : m), k(atom ? 128 : m), steps((m + q - 1) / q),
         key(prefix) {}
+  Real qkvgWeights() {
+    check(!local && channels == 768 && h == 16 && samples == 5 && q == m && steps == 1,
+          "wide token layout");
+    const string joined = key + "packedQKVG";
+    auto it = t.cache.find(joined);
+    if (it != t.cache.end())
+      return it->second;
+    constexpr int size = 768 * 768;
+    Real w(4 * size);
+    int offset = 0;
+    for (const char* name : {"qProjection", "kProjection", "vProjection", "gatingQuery"}) {
+      auto src = t.weights.f(key + name, size);
+      transposeK<<<grid(size), 256>>>(src.data(), w.data() + offset, 768, 768, false);
+      ck(cudaGetLastError());
+      offset += size;
+    }
+    t.cache.emplace(joined, w);
+    return w;
+  }
   Modulation modulation(Real s, const string& name) {
     auto b = norm(t.weights, s, c, key + name + "SingleCondLayerNormScale");
     auto g =
@@ -159,7 +201,8 @@ struct Block {
     bool reuse = local && steps >= 64;
     int gap = reuse ? (k - q) / q : 0, pitch = steps + gap;
     int z = samples * h * pitch - gap, kvStride = reuse ? q : k;
-    check(bias.size() == size_t(steps) * q * k * h && query.size() == size_t(samples) * m * channels,
+    size_t len = size_t(samples) * m * channels;
+    check(bias.size() == size_t(steps) * q * k * h && query.size() == len * (wide ? 4 : 1),
           "attention shape");
     auto pack = [&](Real x, bool isQ) {
       int stride = isQ ? q : kvStride;
@@ -170,7 +213,21 @@ struct Block {
       ck(cudaGetLastError());
       return out;
     };
-    auto a = pack(query, true), b = pack(keys, false), v = pack(values, false);
+    Real a, b, v;
+    if (wide) {
+      a = Real(len);
+      b = Real(len);
+      v = Real(len);
+      gate = Real(len);
+      auto qb = t.weights.f(key + "qBias", 768);
+      wideQKVGK<<<grid(len), 256>>>(query.data(), qb.data(), a.data(), b.data(), v.data(), gate.data(),
+                                    m, float(1. / std::sqrt(double(d))), len);
+      ck(cudaGetLastError());
+    } else {
+      a = pack(query, true);
+      b = pack(keys, false);
+      v = pack(values, false);
+    }
     Real scores(size_t(z) * q * k);
     const float one = 1, zero = 0;
     cb(cublasGemmStridedBatchedEx(t.h, CUBLAS_OP_T, CUBLAS_OP_N, k, q, d, &one, b.data(), CUDA_R_32F, d,
@@ -187,7 +244,7 @@ struct Block {
                                   kvStride * d, scores.data(), CUDA_R_32F, k, q * k, &zero, a.data(),
                                   CUDA_R_32F, d, q * d, z, CUBLAS_COMPUTE_32F_FAST_TF32,
                                   CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    Real out(query.size());
+    Real out(len);
     unpackK<<<grid(out.size()), 256>>>(a.data(), out.data(), gate.data(), m, h, d, q, pitch, out.size());
     ck(cudaGetLastError());
     return out;
@@ -199,20 +256,33 @@ struct Block {
     auto qn = adaptive(x, s, local ? "q" : "", cached ? &cached->query : nullptr);
     // The key normalization still reads the normalized query, separately for every draw.
     auto kn = local ? adaptive(qn, s, "k", cached ? &cached->key : nullptr) : qn;
-    auto u = affine(t, qn, channels, channels, key + "qProjection", key + "qBias");
-    auto v = t.linear(kn, channels, channels, key + "kProjection");
-    auto w = t.linear(kn, channels, channels, key + "vProjection");
-    auto g = t.linear(qn, channels, channels, key + "gatingQuery");
-    sigmoid(g);
-    auto ctx = attention(u, v, w, g, bias);
+    Real ctx;
+    if (wide) {
+      auto joined = t.project(qn, qkvgWeights(), channels);
+      ctx = attention(joined, {}, {}, {}, bias);
+    } else {
+      auto u = affine(t, qn, channels, channels, key + "qProjection", key + "qBias");
+      auto v = t.linear(kn, channels, channels, key + "kProjection");
+      auto w = t.linear(kn, channels, channels, key + "vProjection");
+      auto g = t.linear(qn, channels, channels, key + "gatingQuery");
+      sigmoid(g);
+      ctx = attention(u, v, w, g, bias);
+    }
     auto o = t.linear(ctx, channels, channels, key + "Transition2");
     gatedResidual(x, o, cached ? cached->attentionGate : residualGate(s, ""));
     auto z = adaptive(x, s, "ffw", cached ? &cached->transition : nullptr);
     int d2 = channels * 2;
     auto weight = t.transposed(key + "ffwTransition1", channels, 2 * d2);
-    auto l = t.project(z, weight.sub(0, channels * d2), channels);
-    auto r = t.project(z, weight.sub(channels * d2, channels * d2), channels);
-    gateK<<<grid(l.size()), 256>>>(l.data(), r.data(), l.size());
+    Real l;
+    if (wide) {
+      auto joined = t.project(z, weight, channels);
+      l = Real(z.size() * 2);
+      wideGateK<<<grid(l.size()), 256>>>(joined.data(), l.data(), l.size());
+    } else {
+      l = t.project(z, weight.sub(0, channels * d2), channels);
+      auto r = t.project(z, weight.sub(channels * d2, channels * d2), channels);
+      gateK<<<grid(l.size()), 256>>>(l.data(), r.data(), l.size());
+    }
     ck(cudaGetLastError());
     auto b = t.linear(l, d2, channels, key + "ffwTransition2");
     gatedResidual(x, b, cached ? cached->transitionGate : residualGate(s, "ffw"));
