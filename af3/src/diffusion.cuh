@@ -66,9 +66,9 @@ __global__ void addVectorK(float* x, const float* v, size_t rows, int C) {
 
 // The plain gated transition used by the conditioning: LN (scale, offset), SwiGLU, project.
 // (in row chunks: at 2088 tokens the pair's wide intermediate alone was 8.9 GB)
-inline void plainTransition(float* x, size_t rows, int C, int factor, const std::string& P) {
+inline void plainTransition(float* x, size_t rows, int C, int factor, const std::string& P, size_t chunk = CHUNK) {
   int I = C * factor;
-  size_t per = std::max<size_t>(1, std::min(rows, CHUNK / (2 * I)));
+  size_t per = std::max<size_t>(1, std::min(rows, chunk / (2 * I)));
   float* xn = scratch<float>("pt.xn", per * C);
   float* wide = scratch<float>("pt.wide", per * 2 * I);
   float* gated = scratch<float>("pt.gated", per * I);
@@ -83,6 +83,7 @@ inline void plainTransition(float* x, size_t rows, int C, int factor, const std:
 
 // On a 6 GiB laptop the streamed conditioning and full noise schedule can each
 // exhaust the reserve. Keep the regular plans for larger cards and sharded folds.
+constexpr size_t NUCLEO_EXTRA_FREE = (size_t)192 << 20;
 inline bool smallNucleoCard() {
   return mg::WORLD == 1 && M.flag("trunk.dialect.rnaPtm") && cardBytes() <= ((size_t)8 << 30);
 }
@@ -6850,7 +6851,9 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   f.preSingle = f.preSnProj = nullptr;
   // The two plainTransition calls reuse the same chunk of pt.xn (Cs),
   // pt.wide (4*Cs) and pt.gated (2*Cs) while the schedule is resident.
-  const size_t aux = smallNucleoCard() ? std::min<size_t>((size_t)S * n, CHUNK / (4 * Cs)) * Cs * 7 * sizeof(float) : 0;
+  const bool small = smallNucleoCard();
+  const size_t chunk = small ? CHUNK / 2 : CHUNK;
+  const size_t aux = small ? NUCLEO_EXTRA_FREE + std::min<size_t>((size_t)S * n, chunk / (4 * Cs)) * Cs * 7 * sizeof(float) : 0;
   if (!lever("diff.precompute", (size_t)S * n * (2 * Cs + perToken) * 4 + aux, { "pre.single", "pre.snProj", "pre.sn" })) {
     releaseScratch({ "pre." }); f.usePre = false; return;
   }
@@ -6897,7 +6900,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
       toHalfK<<<blocks(rows * Cs), 256, 0, STREAM>>>(f.preSingle, sn16, rows * Cs);
     linear<half, float>(sn16, f.preSnProj, rows, Cs, perToken, "diffusion.singleCondEmbeddingProjection");
   } else {
-    for (int k = 0; k < 2; ++k) plainTransition(f.preSingle, rows, Cs, 2, P + ".singleTransitions." + std::to_string(k));
+    for (int k = 0; k < 2; ++k) plainTransition(f.preSingle, rows, Cs, 2, P + ".singleTransitions." + std::to_string(k), chunk);
     singleFinalNorm(f.preSingle, rows);
     float* sn = scratch<float>("pre.sn", rows * Cs);
     singleCondEmbeddingNorm(f.preSingle, sn, rows, Cs);

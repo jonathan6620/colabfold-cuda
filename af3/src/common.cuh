@@ -464,7 +464,7 @@ inline void trim() {     // (every kept buffer unmapped, and the idle pieces bac
 // launch of its single track's kernels failed - "CUDA unknown error before stage single" (or "out of memory"), and
 // only where the host ran ahead of the device: with every stage synchronised it folded (2026-12-01). So the card keeps
 // CARD_FREE_KEPT free of them: given back to it after each synchronised release, and asked of it before a new piece
-static constexpr size_t CARD_FREE_KEPT = (size_t)1 << 30;
+inline LF_TLS size_t CARD_FREE_KEPT = (size_t)1 << 30;
 inline size_t cardFree() { size_t f, t; CK(cudaMemGetInfo(&f, &t)); return f; }
 // ...but not the same pieces over and over: where a stage's own buffers dip into the kept gigabyte, every block gave them
 // back and its next buffers created them again - OpenBind-0 at 1,025 tokens in 6 GB, from the third fold of a process, 26

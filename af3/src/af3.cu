@@ -494,6 +494,9 @@ static int foldMain(int argc, char** argv) {
   bool anotherJobRan = false, startedAfresh = false;
   auto foldsAlone = [&] {
     startedAfresh = false; LASTING_BYTES = 0;
+    // Leave room for the display and driver alongside the gigabyte kept
+    // free on a small RNA card. Only idle pages are returned to the card.
+    pages::CARD_FREE_KEPT = MEM_RESERVE + (smallNucleoCard() ? NUCLEO_EXTRA_FREE : 0);
     if (affinityPass) return;     // (the same job's second fold, in another precision: it follows the first in a new process too - CODEX)
     if (!LF_COLD_IF_TIGHT || !haveWeights || mg::WORLD > 1 || !anotherJobRan) { anotherJobRan = true; return; }
     // Reclaim idle pages between RNA jobs. A shorter job's cached pages
