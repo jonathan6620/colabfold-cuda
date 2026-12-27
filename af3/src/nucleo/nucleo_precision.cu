@@ -107,6 +107,9 @@ __global__ void restoreRealK(const float* src, float* dst, int count) {
   if (j < count)
     dst[(j / 447) * 449 + layout(j % 447)] = src[j];
 }
+bool validMode(const char* mode) {
+  return mode && string(mode) == "window";
+}
 struct Diffusion {
   Native model;
   Handle context;
@@ -115,10 +118,48 @@ struct Diffusion {
   fp::Step step;
   int n, atoms, ns;
   Real base, condition, output, noisy, levels;
+  bool wantWindow;
+  Real scheduled;
+  size_t cursor = 0;
+  void setLevels(const float* values, size_t count) {
+    if (!wantWindow)
+      return;
+    constexpr size_t width = fp::TokenWindow::width;
+    size_t freeBytes = 0, totalBytes = 0;
+    ck(cudaMemGetInfo(&freeBytes, &totalBytes));
+    // 24 blocks x six float projections x five steps, plus single().
+    const size_t need = width * n * (24 * 6 * 768 + 384) * sizeof(float);
+    if (!step.shareTokenCondition || NUCLEO_BF16_CC != 120 || count < width ||
+        freeBytes < need + (size_t(4) << 30)) {
+      fprintf(stderr, "nucleo1: conditioning window unavailable, using one level\n");
+      return;
+    }
+    check(values && !scheduled.size() && !cursor, "noise schedule");
+    scheduled = Real(count);
+    ck(cudaMemcpyAsync(scheduled.data(), values, count * sizeof(float), cudaMemcpyHostToDevice,
+                       cudaStreamPerThread));
+    fprintf(stderr, "nucleo1: conditioning window %zu levels, %zu steps, %zu bytes\n",
+            width, count, need);
+  }
+  Real conditioning() {
+    constexpr size_t width = fp::TokenWindow::width;
+    if (scheduled.size()) {
+      check(cursor < scheduled.size(), "noise step");
+      size_t pos = cursor++;
+      size_t slot = pos % width;
+      if (pos - slot + width <= scheduled.size()) {
+        if (!slot)
+          step.prefetch(net.single(base, scheduled.sub(pos, width)));
+        return step.selectLevel(int(slot));
+      }
+    }
+    step.window.index = -1;
+    return net.single(base, levels);
+  }
   Diffusion(Source input, int tokens, int a, int count, const float* single, const float* trunkPair,
-            const float* target)
+            const float* target, const char* mode)
       : model(input), net{model, context.h, tokens, {}}, embed(net, model, model, a), step(net, embed, count),
-        n(tokens), atoms(a), ns(count) {
+        n(tokens), atoms(a), ns(count), wantWindow(mode && string(mode) == "window") {
     check(n >= 1 && n <= 512 && ns >= 1 && ns <= 5 && single && trunkPair && target, "diffusion layout");
     Real tf(n * 449);
     ck(cudaMemsetAsync(tf.data(), 0, tf.size() * sizeof(float)));
@@ -144,7 +185,7 @@ struct Diffusion {
                                                   noisy.size());
     noiseLevelK<<<1, 32>>>(level, levels.data(), ns);
     ck(cudaGetLastError());
-    auto s = net.single(base, levels);
+    auto s = conditioning();
     auto coords = step.predict(noisy, levels, condition, s);
     writeCoordinatesK<<<grid(coords.size()), 256>>>(coords.data(), embed.idx.data(), output.data(), atoms,
                                                     n * 24, coords.size());
@@ -153,8 +194,13 @@ struct Diffusion {
   }
 };
 Diffusion* begin(Source src, int n, int atoms, int samples, const float* single, const float* pair,
-                 const float* target) try {
-  return new Diffusion(src, n, atoms, samples, single, pair, target);
+                 const float* target, const char* mode) try {
+  return new Diffusion(src, n, atoms, samples, single, pair, target, mode);
+} catch (const std::exception& e) {
+  fail(e);
+}
+void schedule(Diffusion* f, const float* levels, size_t count) try {
+  f->setLevels(levels, count);
 } catch (const std::exception& e) {
   fail(e);
 }

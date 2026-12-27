@@ -100,15 +100,17 @@ inline void gatedResidual(Real x, Real y, Real g) {
   ck(cudaGetLastError());
 }
 
-// Per-atom parameters depend on the input and the block, never on coordinates
-// or the noise level. Each instance belongs to one diffusion batch.
+// An atom block reuses these parameters for a batch. A token block can
+// reuse one slice of a prefetched group of noise levels, and has no key modulation.
 struct Modulation {
   Real scale, shift;
 };
-struct AtomCondition {
+struct BlockCondition {
   Modulation query, key, transition;
   Real attentionGate, transitionGate;
 };
+
+using AtomCondition = BlockCondition;
 
 struct Block {
   Net& t;
@@ -191,8 +193,9 @@ struct Block {
     return out;
   }
 
-  void step(Real x, Real s, Real bias, const AtomCondition* cached = nullptr) {
-    check(!cached || local, "atom conditioning on token block");
+  void step(Real x, Real s, Real bias, const BlockCondition* cached = nullptr) {
+    if (cached)
+      check(local == bool(cached->key.scale.size()), "conditioning type");
     auto qn = adaptive(x, s, local ? "q" : "", cached ? &cached->query : nullptr);
     // The key normalization still reads the normalized query, separately for every draw.
     auto kn = local ? adaptive(qn, s, "k", cached ? &cached->key : nullptr) : qn;

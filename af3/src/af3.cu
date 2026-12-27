@@ -200,6 +200,8 @@ static int foldMain(int argc, char** argv) {
 #ifdef NUCLEO_BF16
   int rngBlocks = 0;
   bool useBf16 = false;
+  const char* nucleoMode = nullptr;
+  constexpr char modeFlag[] = "--nucleo-diffusion=";
   constexpr char rngFlag[] = "--nucleo-rng-blocks=";
 #else
   constexpr bool useBf16 = false;
@@ -236,6 +238,13 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--nucleo-bf16")) {
       if (useBf16) { fprintf(stderr, "Duplicate BF16 flag\n"); return 1; }
       useBf16 = true;
+    }
+    else if (!strncmp(argv[i], modeFlag, sizeof(modeFlag) - 1)) {
+      if (nucleoMode) { fprintf(stderr, "Duplicate Nucleo diffusion mode\n"); return 1; }
+      nucleoMode = argv[i] + sizeof(modeFlag) - 1;
+      if (!nucleo_precision::validMode(nucleoMode)) {
+        fprintf(stderr, "Unknown Nucleo diffusion mode\n"); return 1;
+      }
     }
     else if (!strncmp(argv[i], rngFlag, sizeof(rngFlag) - 1)) {
       if (!nucleo::parseRngBlocks(argv[i] + sizeof(rngFlag) - 1, rngBlocks)) {
@@ -295,6 +304,9 @@ static int foldMain(int argc, char** argv) {
   }
   if (rngBlocks && !useBf16) {
     fprintf(stderr, "--nucleo-rng-blocks requires --nucleo-bf16\n"); return 1;
+  }
+  if (nucleoMode && !useBf16) {
+    fprintf(stderr, "--nucleo-diffusion requires --nucleo-bf16\n"); return 1;
   }
   if (useBf16 && (!fast || rngBlocks != 1024 || recycleTolerance > 0 || bf16Overrides(diffusion)))
     return bf16Usage();
@@ -1443,7 +1455,7 @@ static int foldMain(int argc, char** argv) {
 #ifdef NUCLEO_BF16
     nucleo_precision::Diffusion* bfSampler = nullptr;
     if (useBf16)
-      bfSampler = nucleo_precision::begin(bfSource, nD, bfAtoms, NS, dS, dP, dTf);
+      bfSampler = nucleo_precision::begin(bfSource, nD, bfAtoms, NS, dS, dP, dTf, nucleoMode);
 #endif
     std::vector<float> xs = NS ? sample(steps, mySeeds, mask, [&](const float* noisy, float tHat, const float* dLevel) {
 #ifdef NUCLEO_BF16
@@ -1451,10 +1463,12 @@ static int foldMain(int argc, char** argv) {
 #endif
       return (const float*)denoiseStep(df, noisy, tHat, dLevel);
     }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) {
-      // The full schedule needs several hundred MiB for long RNA inputs.
-      // Use the existing per-step conditioning path on small cards, keeping all five draws together.
 #ifdef NUCLEO_BF16
-      if (useBf16) return;
+      if (useBf16) {
+        if (bfSampler && nucleoMode)
+          nucleo_precision::schedule(bfSampler, levels.data(), levels.size());
+        return;
+      }
 #endif
       precomputeConditioning(df, levels);
     }, dopt, &df) : std::vector<float>();

@@ -17,8 +17,10 @@ void update(Run*, int pass, int rows, const int* residues, const float* deletion
             float* pair);
 void finish(Run*);
 struct Diffusion;
+bool validMode(const char* mode);
+void schedule(Diffusion*, const float* levels, size_t count);
 Diffusion* begin(Source, int tokens, int atoms, int samples, const float* single, const float* pair,
-                 const float* target);
+                 const float* target, const char* mode);
 const float* denoise(Diffusion*, const float* positions, const float* level);
 void close(Diffusion*);
 

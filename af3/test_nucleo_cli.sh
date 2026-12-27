@@ -29,6 +29,10 @@ rejected "single-GPU Nucleo" "${mode[@]}" "${replay[@]}" --embeddings-only
 rejected "unknown flag" "${mode[@]}" --nucleo-test-f32-heads
 rejected "unknown flag" "${mode[@]}" --nucleo-direct-distance
 rejected "unknown flag" "${mode[@]}" --nucleo-probe=snapshot
+rejected "requires --nucleo-bf16" --family=nucleo1 --nucleo-diffusion=window "${replay[@]}"
+rejected "Unknown Nucleo diffusion mode" "${mode[@]}" "${replay[@]}" --nucleo-diffusion=unknown
+rejected "Unknown Nucleo diffusion mode" "${mode[@]}" "${replay[@]}" --nucleo-diffusion=
+rejected "Duplicate Nucleo diffusion mode" "${mode[@]}" "${replay[@]}" --nucleo-diffusion=window --nucleo-diffusion=window
 rejected "requires --nucleo-bf16" --family=nucleo1 "${replay[@]}"
 rejected "requires --nucleo-rng-blocks=1024" "${mode[@]}" "${replay[@]}" --update=multistep
 for flag in --approx --approx=2 --sigma-max=100 --motif=unused --chai-second-order; do

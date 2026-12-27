@@ -72,6 +72,31 @@ inline bool canShareTokenCondition(cublasHandle_t h, int n, int samples) {
   return (ada || blackwell) && version == 120902;
 }
 
+// Each of the five conditioning inputs used to contain five identical
+// copies of one noise level. Give each row group a different level while
+// preserving the original five-draw GEMM shapes. The sampler still calls
+// the denoiser sequentially. No coordinates are predicted in advance.
+struct TokenWindow {
+  static constexpr int width = 5;
+  BlockCondition blocks[24];
+  Real single;
+  int index = -1;
+  BlockCondition slice(int i, int n) const {
+    check(index >= 0 && index < width, "conditioning window index");
+    size_t len = size_t(n) * 768;
+    const auto& b = blocks[i];
+    auto get = [&](const Real& x) { return x.sub(index * len, len); };
+    return {{get(b.query.scale), get(b.query.shift)}, {},
+            {get(b.transition.scale), get(b.transition.shift)},
+            get(b.attentionGate), get(b.transitionGate)};
+  }
+};
+__global__ void repeatLevelK(const float* src, float* out, int length, int total) {
+  int i = blockIdx.x * 256 + threadIdx.x;
+  if (i < total)
+    out[i] = src[i % length];
+}
+
 struct Step {
   Net& t;
   Embed& emb;
@@ -147,6 +172,28 @@ struct Step {
       atomBlock(stack, i).step(x, c, atomBiases[stack][i], &atomConditions[stack][i]);
     return x;
   }
+  string tokenKey(int i) const {
+    return T + "superBlocks." + std::to_string(i / 4) + ".blocks." + std::to_string(i % 4) + ".";
+  }
+  TokenWindow window;
+  void prefetch(Real s) {
+    check(shareTokenCondition && s.size() == size_t(TokenWindow::width) * n * 384, "conditioning shape");
+    window.single = s;
+    for (int i = 0; i < 24; ++i) {
+      Block b(t, false, n, samples, tokenKey(i));
+      window.blocks[i] = {b.modulation(s, ""), {}, b.modulation(s, "ffw"),
+                          b.residualGate(s, ""), b.residualGate(s, "ffw")};
+    }
+  }
+  Real selectLevel(int i) {
+    window.index = i;
+    int len = n * 384;
+    Real out(len * samples);
+    auto s = window.single.sub(size_t(i) * len, len);
+    repeatLevelK<<<grid(out.size()), 256>>>(s.data(), out.data(), len, out.size());
+    ck(cudaGetLastError());
+    return out;
+  }
   Real tokenStack(Real x, Real s) {
     // noiseLevelK broadcasts a single level. Keep the full single() and
     // aggregate() calculations, then reuse the first copy only for the
@@ -155,9 +202,13 @@ struct Step {
       s = s.sub(0, size_t(n) * 384);
     for (int i = 0; i < 24; ++i) {
       const auto& bias = tokenBiases[i];
-      auto key = T + "superBlocks." + std::to_string(i / 4) + ".blocks." + std::to_string(i % 4) + ".";
-      Block b(t, false, n, samples, key);
-      b.step(x, s, bias);
+      Block b(t, false, n, samples, tokenKey(i));
+      if (window.index >= 0) {
+        auto prepared = window.slice(i, n);
+        b.step(x, s, bias, &prepared);
+      } else {
+        b.step(x, s, bias);
+      }
     }
     auto y = norm(t.weights, x, 768, "diffusion.outputNormScale");
     return y;
