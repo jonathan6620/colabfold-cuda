@@ -48,6 +48,9 @@ search). See the [top README](../README.md#what-you-need).
 
 Every model other than Boltz-2 and Chai-1 refuses a job that carries pocket or contact constraints.
 
+For Nucleo RNA, an [optional BF16 trunk and TF32 diffusion path](../dev/nucleo1.md) lets you compare
+one noise level at a time with groups of five on an RTX 5090. The standard build and model defaults stay the same.
+
 ## Input
 
 ### A job file
