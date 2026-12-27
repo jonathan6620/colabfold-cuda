@@ -168,6 +168,8 @@ a single GPU. Contact maps are outside this feature.
 For a local regression check, run `python3 af3/test_nucleo_templates.py
 "$RNA_WEIGHTS" --plain "$ORIGINAL_WEIGHTS"`. It alternates inputs of the
 same length in a resident batch and verifies the no-template control.
+It also queues invalid exports between two valid jobs, checks each error
+and compares both successful structures with the batch output.
 
 ### Contacts (Helico)
 

@@ -527,6 +527,7 @@ static int foldMain(int argc, char** argv) {
   { std::string err; if (!M.tryLoad(inputs[which], err)) lfFailJob(err); }   // (a served job's input it cannot read: the job ends, not the server)
   if (!M.has("batch.seqMask")) lfFailJob(inputs[which] + "/model.idx is incomplete: it has no batch.seqMask");
   if (!M.has("batch.tokens")) lfFailJob(inputs[which] + "/model.idx is incomplete: it has no batch.tokens");      // (asked just below: a job's failure, not the server's)
+  if (M.has("batch.rnaTemplates")) checkRnaTemplates();
   if (!hadTemplate && access((inputs[which] + "/model.idx").c_str(), R_OK) != 0) {
     fprintf(stderr, "af3: the input %s was removed while it was being read\n", inputs[which].c_str()); return 1;
   }

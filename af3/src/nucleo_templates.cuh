@@ -18,26 +18,49 @@ __global__ void rnaTemplateActK(float* act, const float* pair, const float* row,
   if (b > 0 && b <= bins) { v += linearD[(size_t)(b - 1) * C + c]; }
   act[t] = v;
 }
+// Check a served input once, on the host, before preparing the device for this job.
+// In particular a bad later slot must fail before the first slot runs.
+inline void checkRnaTemplates() {
+  const std::string P = "trunk.rnaTemplate.";
+  const double count = M.meta("batch.rnaTemplates");
+  if (!M.flag("trunk.dialect.rnaPtm") || !(count >= 1 && count <= 4) || count != std::floor(count))
+    lfFailJob("RNA template features require nucleo1 and one to four slots");
+  if (mg::WORLD > 1) lfFailJob("Nucleo's RNA templates require a single GPU");
+  if (!M.has(P + "channels"))
+    lfFailJob("this nucleo1 bundle has no RNA template weights; convert the checkpoint with --conditioning or omit templates");
+  if (M.meta("trunk.embedder.pairChannels", 0) != 128 || M.meta("trunk.embedder.targetFeatWidth", 0) != 447 ||
+      M.meta(P + "channels") != 128 || M.meta(P + "bins", 0) != 39 || M.meta(P + "blockCount", 0) != 2)
+    lfFailJob("the RNA template embedder requires 447 inputs, 128 channels, 39 bins and two blocks");
+  auto weight = [&](const std::string& key, size_t length) {
+    if (!M.has(P + key) || M.len(P + key) != length) lfFailJob("missing or mismatched RNA template weight " + key);
+  };
+  weight("sRow", 447 * 128); weight("sCol", 447 * 128);
+  weight("linearD", 39 * 128); weight("linearDRaw", 128);
+  weight("outputLayerNormScale", 128); weight("outputLayerNormOffset", 128); weight("outputLinear", 128 * 128);
+  for (int b = 0; b < 2; ++b) weight("blocks." + std::to_string(b) + ".pairTransition.transition1", 128 * 1024);
+  const size_t n = M.len("batch.seqMask");
+  if (!n || n > INT_MAX || M.meta("batch.tokens") != n) lfFailJob("RNA template token count disagrees with batch.seqMask");
+  for (int k = 0; k < (int)count; ++k) {
+    const std::string S = "batch.rnaTemplate." + std::to_string(k);
+    auto input = [&](const std::string& key, size_t length) {
+      if (!M.has(key) || M.at(key).kind != 't' || M.len(key) != length)
+        lfFailJob(key + ": missing or mismatched RNA template input for " + std::to_string(n) + " tokens");
+      return M.f(key);
+    };
+    const float* xyz = input(S + ".coords", 3 * n);
+    const float* mask = input(S + ".mask", n);
+    for (size_t i = 0; i < 3 * n; ++i)
+      if (!std::isfinite(xyz[i])) lfFailJob(S + ": non-finite C1' coordinate");
+    for (size_t i = 0; i < n; ++i)
+      if (mask[i] != 0 && mask[i] != 1) lfFailJob(S + ": expected a binary C1' mask");
+  }
+}
 template <class T>
 void rnaTemplateEmbedding(Trunk& t) {
   const std::string P = "trunk.rnaTemplate.";
-  const double count = M.meta("batch.rnaTemplates");
-  if (count == 0) return;
-  if (!M.flag("trunk.dialect.rnaPtm") || !(count >= 1 && count <= 4) || count != (int)count) {
-    fprintf(stderr, "RNA template features require nucleo1 and one to four slots\n"); lfExit(1);
-  }
-  const int slots = (int)count;
-  if (!M.has(P + "channels")) {
-    fprintf(stderr, "this nucleo1 bundle has no RNA template weights; convert the checkpoint with --conditioning or omit templates\n"); lfExit(1);
-  }
-  if (sharded(t)) { fprintf(stderr, "Nucleo's RNA templates have no several-GPU form\n"); lfExit(1); }
+  const int slots = (int)M.meta("batch.rnaTemplates");
   const int n = t.n, C = t.C; const size_t pairs = (size_t)n * n, elems = pairs * C;
   const int bins = (int)M.meta(P + "bins"), nb = (int)M.meta(P + "blockCount");
-  if (C != 128 || bins != 39 || nb != 2 || (int)M.meta(P + "channels") != C ||
-      lenW(P + "sRow") != (size_t)t.F * C || lenW(P + "sCol") != (size_t)t.F * C ||
-      lenW(P + "linearD") != (size_t)bins * C || lenW(P + "linearDRaw") != (size_t)C) {
-    fprintf(stderr, "the RNA template embedder is not %d -> %d channels over %d bins\n", t.F, C, bins); lfExit(1);
-  }
   const bool tight = shortPair(pairs, C);
   float* rc = scratch<float>("nucleo.trc", 2 * (size_t)n * C); float* row = rc, *col = rc + (size_t)n * C;
   linear<float, float>(t.targetFeat, row, n, t.F, C, P + "sRow");
@@ -47,9 +70,6 @@ void rnaTemplateEmbedding(Trunk& t) {
   if (slots != 1) CK(cudaMemsetAsync(summed, 0, elems * 4, STREAM));
   for (int k = 0; k < slots; ++k) {
     const std::string S = "batch.rnaTemplate." + std::to_string(k);
-    if (!M.has(S + ".coords") || !M.has(S + ".mask") || M.len(S + ".coords") != (size_t)n * 3 || M.len(S + ".mask") != (size_t)n) {
-      fprintf(stderr, "%s: missing or mismatched coordinates/mask (expected %d tokens)\n", S.c_str(), n); lfExit(1);
-    }
     float* rows = scratch<float>("nucleo.trows", 10 * (size_t)n);
     float* dist = scratch<float>("nucleo.tgeom", 2 * pairs); float* bin = dist + pairs;
     CB(nucleo::templateGeometry(H, STREAM, Fdev(S + ".coords"), Fdev(S + ".mask"), n, bins, rows, dist, bin));
@@ -68,5 +88,6 @@ void rnaTemplateEmbedding(Trunk& t) {
   }
   if (slots != 1) scaleK<<<blocks((elems & 3) == 0 ? (elems >> 2) : elems), 256, 0, STREAM>>>(summed, 1.f / slots, elems);
   linearIntoPair<float>(summed, t.pair, t.p16, 0, pairs, C, C, P + "outputLinear");
-  if (tight) releaseScratch({ "nucleo.t", "tri.", "trib.", "grid.", "tr.", "p16." });
+  if (tight) releaseScratch({ "nucleo.", "tri.", "trib.", "grid.", "tr.", "p16." });
+  else releaseScratchStream({ "nucleo." });     // these buffers are private to this stack and stream
 }

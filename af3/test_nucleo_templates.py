@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import shutil
+import struct
 import subprocess
 import tempfile
 from pathlib import Path
@@ -61,6 +63,55 @@ def check(work: Path) -> None:
         seen[name] = xyz
 
 
+def check_recovery(work: Path, command: list[str]) -> None:
+    """Send malformed exports through the server's queue between two valid jobs."""
+    reader = Path(command[0]).parent / "cpp/featurise/featurise"
+    good = work / "input"
+    subprocess.run(
+        [str(reader), "af3-featurise", str(good), "--family=nucleo1", "--no-weights", "--job=two.json", "--seed=7"],
+        cwd=work, check=True, timeout=60,
+    )
+    queue = work / "queue"
+    queue.mkdir()
+    errors = {
+        "1": ("batch.rnaTemplates", "one to four slots"),
+        "2": ("batch.rnaTemplate.1.mask", "mismatched RNA template input"),
+        "3": ("batch.rnaTemplate.1.coords", "non-finite C1' coordinate"),
+        "4": ("batch.rnaTemplate.1.mask", "binary C1' mask"),
+    }
+    for key in ("0", *errors, "5"):
+        source = good
+        if key in errors:
+            source = work / f"bad{key}"
+            shutil.copytree(good, source)
+            index = source / "model.idx"
+            lines = index.read_text().splitlines()
+            (i,) = [i for i, line in enumerate(lines) if line.split()[1] == errors[key][0]]
+            fields = lines[i].split()
+            if key in ("1", "2"):
+                fields[-1] = "1.5" if key == "1" else str(int(fields[-1]) - 1)
+                lines[i] = " ".join(fields)
+                index.write_text("\n".join(lines) + "\n")
+            else:
+                with (source / "model.bin").open("r+b") as f:
+                    f.seek(int(fields[2]) * 4)
+                    f.write(struct.pack("<f", math.nan if key == "3" else 0.5))
+        (queue / f"{key}.job").write_text(f"{source}\n--seed=7\n--out={work}/served{key}.cif\n")
+    (queue / "z.job").write_text("quit\n")
+    subprocess.run([*command, f"--serve={queue}"], cwd=work, check=True, timeout=180)
+    for key, (_, message) in errors.items():
+        log = (queue / f"{key}.log").read_text()
+        if (queue / f"{key}.done").read_text().strip() != "1" or message not in log or "trunk:" in log:
+            raise ValueError(f"job {key} should have failed before the trunk ran\n{log}")
+        if (work / f"served{key}.cif").exists():
+            raise ValueError(f"invalid job {key} wrote a structure")
+    for key in ("0", "5"):
+        if (queue / f"{key}.done").read_text().strip() != "0":
+            raise ValueError((queue / f"{key}.log").read_text())
+        if coordinates(work / f"served{key}.cif") != coordinates(work / "fold2.cif"):
+            raise ValueError(f"server changed the valid two-slot job {key}")
+
+
 def main() -> None:
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("weights", type=Path, help="converted nucleo1 directory with RNA template weights")
@@ -75,6 +126,7 @@ def main() -> None:
             [*common, f"--weights={args.weights.resolve()}", "--batch=jobs.txt"], check=True, cwd=work, timeout=300
         )
         check(work)
+        check_recovery(work, [*common, f"--weights={args.weights.resolve()}"])
         if args.plain:
             plain = [*common, f"--weights={args.plain.resolve()}", "--seed=7"]
             subprocess.run([*plain, "--job=plain.json", "--out=base.cif"], check=True, cwd=work, timeout=120)
